@@ -1,5 +1,5 @@
 // PrivacyHelper.cpp
-// Version: v0.3.0 (cursormode=magnify is the default)
+// Version: v0.4.0 (Sidecar IPC + custom hotkeys + PIPE_REJECT_REMOTE_CLIENTS)
 //   - Watchdog survives sleep/resume; single instance; safe log truncation.
 //   - Re-hides the cursor after theme / pointer scheme changes and resume.
 //   - Background image is copied to memory, so the file is not locked.
@@ -205,8 +205,11 @@ static void ApplyHotkeys(HWND hwnd)
     UnregisterHotKey(hwnd, HOTKEY_ID_TOGGLE_KEYBOARD);
     UnregisterHotKey(hwnd, HOTKEY_ID_TOGGLE_CURSOR);
 
-    if (!RegisterHotKey(hwnd, HOTKEY_ID, g_hkExit.mods | MOD_NOREPEAT, g_hkExit.vk))
-        Log(L"RegisterHotKey(exit) failed, err=%lu", GetLastError());
+    if (!RegisterHotKey(hwnd, HOTKEY_ID, g_hkExit.mods | MOD_NOREPEAT, g_hkExit.vk)) {
+        Log(L"RegisterHotKey(exit) failed, err=%lu, fallback to Ctrl+Alt+F12", GetLastError());
+        g_hkExit = { MOD_CONTROL | MOD_ALT, VK_F12 };
+        RegisterHotKey(hwnd, HOTKEY_ID, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_F12);
+    }
     if (!RegisterHotKey(hwnd, HOTKEY_ID_TOGGLE_MOUSE, g_hkMouse.mods | MOD_NOREPEAT, g_hkMouse.vk))
         Log(L"RegisterHotKey(mouse) failed, err=%lu", GetLastError());
     if (!RegisterHotKey(hwnd, HOTKEY_ID_TOGGLE_KEYBOARD, g_hkKeyboard.mods | MOD_NOREPEAT, g_hkKeyboard.vk))
@@ -828,7 +831,7 @@ static DWORD WINAPI IpcServerThread(LPVOID)
     {
         HANDLE hPipe = CreateNamedPipeW(
             IPC_PIPE_NAME, PIPE_ACCESS_DUPLEX,
-            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
+            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             4, 2048, 2048, 0, pSD ? &sa : nullptr);
         if (hPipe == INVALID_HANDLE_VALUE) { Sleep(500); continue; }
 
