@@ -35,6 +35,7 @@ export const appState = reactive({
 export const pollingOptions = reactive({ fetchLogs: false, paused: false });
 let timer: number | null = null;
 let mutating = false;
+let monitorTick = 0;
 
 function applyIpcSnapshot(res: any) {
   appState.running = Boolean(res.running);
@@ -89,6 +90,13 @@ export async function refreshStatus() {
   }
   if (pollingOptions.fetchLogs) {
     appState.logs = await invoke('read_log_tail', { maxLines: 100 });
+  }
+  monitorTick = (monitorTick + 1) % 2;
+  if (monitorTick === 0) {
+    const nextMonitors = await invoke<MonitorItem[]>('get_monitors').catch(() => null);
+    if (nextMonitors && JSON.stringify(nextMonitors) !== JSON.stringify(appState.monitors)) {
+      appState.monitors = nextMonitors;
+    }
   }
 }
 

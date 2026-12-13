@@ -13,6 +13,14 @@ usePrivacyPolling();
 type TabName = 'dashboard' | 'appearance' | 'hotkeys' | 'doctor' | 'diagnostics';
 type HotkeyField = 'hotkeyToggle' | 'hotkeyExit' | 'hotkeyMouse' | 'hotkeyKeyboard' | 'hotkeyCursor';
 
+const tabMeta: Record<TabName, { title: string; subtitle: string }> = {
+  dashboard: { title: '控制台', subtitle: '管理物理屏幕遮罩、本地输入隔离与实时运行状态' },
+  appearance: { title: '壁纸与预设', subtitle: '自定义遮罩图像、动态主题取色与 PrivacyHelper.cfg 热同步' },
+  hotkeys: { title: '全局快捷键', subtitle: '自定义全局控制与输入隔离热键，支持冲突检测与热重载' },
+  doctor: { title: '环境自检', subtitle: '验证 Program Files 路径、Authenticode 签名与 UIAccess Window Band' },
+  diagnostics: { title: '诊断与日志', subtitle: '测试 INJECTED 输入注入标志，查看 %TEMP%\\PrivacyHelper.log' },
+};
+
 const activeTab = ref<TabName>('dashboard');
 const collapsed = ref(false);
 const theme = ref<'dark' | 'light'>('dark');
@@ -46,6 +54,20 @@ function showToast(msg: string) {
 watch(() => appState.image, (val) => { loadPreviewAndTheme(val); }, { immediate: true });
 watch(activeTab, (tab) => { pollingOptions.fetchLogs = (tab === 'diagnostics'); if (tab === 'diagnostics') refreshStatus(); });
 
+const stageRef = ref<HTMLElement | null>(null);
+const stageSize = ref({ w: 380, h: 152 });
+watch(stageRef, (el, _prev, onCleanup) => {
+  if (!el) return;
+  const update = () => {
+    const r = el.getBoundingClientRect();
+    if (r.width > 40 && r.height > 40) stageSize.value = { w: r.width, h: r.height };
+  };
+  update();
+  const ro = new ResizeObserver(update);
+  ro.observe(el);
+  onCleanup(() => ro.disconnect());
+});
+
 const monitorLayout = computed(() => {
   const list = appState.monitors;
   if (!list.length) return [];
@@ -55,13 +77,87 @@ const monitorLayout = computed(() => {
   const maxY = Math.max(...list.map((m) => m.y + m.height));
   const totalW = Math.max(1, maxX - minX);
   const totalH = Math.max(1, maxY - minY);
-  const scale = Math.min(82 / totalW, 74 / totalH);
-  const offsetX = (100 - totalW * scale) / 2;
-  const offsetY = (100 - totalH * scale) / 2;
+  const availW = Math.max(80, stageSize.value.w - 24);
+  const availH = Math.max(60, stageSize.value.h - 14);
+  const scale = Math.min(availW / totalW, availH / totalH);
+  const offsetX = (stageSize.value.w - totalW * scale) / 2;
+  const offsetY = (stageSize.value.h - totalH * scale) / 2;
+  const gap = list.length > 1 ? 6 : 0;
   return list.map((m, idx) => ({
     ...m, idx,
-    style: { left: `${offsetX + (m.x - minX) * scale}%`, top: `${offsetY + (m.y - minY) * scale}%`, width: `${m.width * scale}%`, height: `${m.height * scale}%` },
+    style: {
+      left: `${offsetX + (m.x - minX) * scale + gap / 2}px`,
+      top: `${offsetY + (m.y - minY) * scale + gap / 2}px`,
+      width: `${Math.max(24, m.width * scale - gap)}px`,
+      height: `${Math.max(24, m.height * scale - gap)}px`,
+    },
   }));
+});
+
+const hasPrimaryMonitor = computed(() => monitorLayout.value.some((m) => m.isPrimary));
+const virtualDesktopSize = computed(() => {
+  const list = appState.monitors;
+  if (!list.length) return '';
+  const minX = Math.min(...list.map((m) => m.x));
+  const minY = Math.min(...list.map((m) => m.y));
+  const maxX = Math.max(...list.map((m) => m.x + m.width));
+  const maxY = Math.max(...list.map((m) => m.y + m.height));
+  return `${maxX - minX}×${maxY - minY}`;
+});
+
+const doctorChecks = computed(() => {
+  const d = doctor.value;
+  if (!d) return [];
+  const tokenOk = appState.running ? appState.uiAccess : (d.inProgramFiles && d.signatureValid);
+  const bandOk = appState.running ? appState.windowBand === 2 : (d.inProgramFiles && d.signatureValid && d.windowsBuildOk);
+  return [
+    {
+      title: '受保护安装目录',
+      detail: d.inProgramFiles ? d.exePath : `当前位于 ${d.exePath}（UIAccess 将被系统拒绝）`,
+      ok: d.inProgramFiles,
+    },
+    {
+      title: 'Authenticode 代码签名',
+      detail: d.signatureValid ? d.signatureMessage : `${d.signatureMessage} · 未检测到有效受信任证书`,
+      ok: d.signatureValid,
+    },
+    {
+      title: '进程令牌 UIAccess',
+      detail: appState.running
+        ? (appState.uiAccess ? 'HasUIAccess = 1' : 'HasUIAccess = 0 (请先运行安装签名脚本)')
+        : (tokenOk ? 'HasUIAccess = 1' : 'HasUIAccess = 0 (请先运行安装签名脚本)'),
+      ok: tokenOk,
+    },
+    {
+      title: 'DWM 窗口层级 (Window Band)',
+      detail: appState.running
+        ? (appState.windowBand === 2 ? 'band = 2 (ZBID_UIACCESS · 可覆盖开始菜单/任务栏)' : `band = ${appState.windowBand} (ZBID_DESKTOP · 无法覆盖系统栏)`)
+        : (bandOk ? 'band = 2 (ZBID_UIACCESS · 可覆盖开始菜单/任务栏)' : 'band = 1 (ZBID_DESKTOP · 无法覆盖系统栏)'),
+      ok: bandOk,
+    },
+  ];
+});
+const doctorPassCount = computed(() => doctorChecks.value.filter((c) => c.ok).length);
+
+const uiAccessPill = computed(() => {
+  if (appState.running) {
+    if (appState.windowBand === 2 && appState.uiAccess) {
+      return { text: '🛡 ZBID_UIACCESS (Band 2)', tone: 'ok' };
+    }
+    return { text: `⚠ Band ${appState.windowBand} · UIAccess=${appState.uiAccess ? 1 : 0}`, tone: 'warn' };
+  }
+  if (!doctor.value) return { text: '🛡 ZBID_UIACCESS (检测中)', tone: '' };
+  if (doctor.value.inProgramFiles && doctor.value.signatureValid) {
+    return { text: '🛡 ZBID_UIACCESS (Band 2)', tone: '' };
+  }
+  return { text: '⚠ UIAccess 未就绪 (去自检)', tone: 'warn' };
+});
+
+const wdaPill = computed(() => {
+  if (doctor.value && !doctor.value.windowsBuildOk) {
+    return { text: '⚠ 不支持 WDA (需 Win10 19041+)', tone: 'warn' };
+  }
+  return { text: '👁 WDA_EXCLUDEFROMCAPTURE', tone: '' };
 });
 
 const cfgPreview = computed(() => [
@@ -79,8 +175,8 @@ const cfgPreview = computed(() => [
 ].join('\n'));
 
 const presetWalls = [
-  { id: 'nord',       name: 'Nord 极地蓝',      c1: '#1c2028', c2: '#2e3440', c3: '#5e81ac' },
   { id: 'aurora',     name: '极光蓝紫',         c1: '#0f172a', c2: '#3b82f6', c3: '#8b5cf6' },
+  { id: 'nord',       name: 'Nord 极地蓝',      c1: '#1c2028', c2: '#2e3440', c3: '#5e81ac' },
   { id: 'forest',     name: '森系深翠',         c1: '#051f16', c2: '#0f766e', c3: '#10b981' },
   { id: 'sunset',     name: '落日琥珀',         c1: '#27100c', c2: '#ea580c', c3: '#db2777' },
   { id: 'sakura',     name: 'V+ 樱花暗夜',      c1: '#120c14', c2: '#3b1d45', c3: '#ec4899' },
@@ -124,10 +220,9 @@ async function applyPreset(name: 'unattended' | 'wallpaper' | 'peekonly') {
     await setSwitch('cursor', true);
     await setCursorModeValue('magnify');
     if (!appState.image) {
-      await selectBuiltinWall(presetWalls[0]); // 当前为纯黑时直接使用内置 Nord 极地蓝
+      await selectBuiltinWall(presetWalls[0]);
     }
   } else {
-    // 仅遮屏防窥：只改输入隔离策略，不动用户当前的壁纸和背景配色
     await setSwitch('mouse', true);
     await setSwitch('keyboard', false);
     await setSwitch('cursor', true);
@@ -153,6 +248,20 @@ const hotkeyItems: Array<{ key: HotkeyField; title: string; desc: string }> = [
   { key: 'hotkeyKeyboard', title: '切换本地键盘阻断', desc: '运行中临时放行/锁定物理键盘' },
   { key: 'hotkeyCursor', title: '切换本地光标隐藏', desc: '运行中临时显示/隐藏物理光标' },
 ];
+
+const hotkeyConflicts = computed(() => {
+  const counts = new Map<string, number>();
+  for (const it of hotkeyItems) {
+    const val = appState[it.key].trim().toLowerCase();
+    if (val) counts.set(val, (counts.get(val) || 0) + 1);
+  }
+  const dupes = new Set<string>();
+  for (const [k, c] of counts) {
+    if (c > 1) dupes.add(k);
+  }
+  return dupes;
+});
+const hasHotkeyWarning = computed(() => Boolean(panelHkErr.value) || hotkeyConflicts.value.size > 0);
 
 function codeToKeyLabel(code: string): string | null {
   if (/^F([1-9]|1[0-2])$/.test(code)) return code;
@@ -229,7 +338,6 @@ onMounted(async () => {
   const savedTheme = localStorage.getItem('ph_theme') as 'dark' | 'light' | null;
   if (savedTheme) { theme.value = savedTheme; document.documentElement.setAttribute('data-theme', savedTheme); getCurrentWindow().setTheme(savedTheme).catch(() => {}); }
   applyBgPreset(undefined, appState.image);
-  applyBgPreset();
   window.addEventListener('keydown', handleRecordKeydown, true);
   runDoctor();
   panelHkErr.value = await invoke<string>('get_panel_hotkey_error');
@@ -241,22 +349,70 @@ onUnmounted(() => { window.removeEventListener('keydown', handleRecordKeydown, t
   <div class="shell">
     <aside class="sidebar" :class="{ collapsed }">
       <div class="logo-row">
-        <div class="logo-mark">P</div>
+        <div class="logo-mark">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3">
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+            <path d="m9 12 2 2 4-4" />
+          </svg>
+        </div>
         <div class="hide-col">
           <div style="font-weight:700;font-size:14.5px;">PrivacyHelper</div>
-          <div style="font-size:11px;opacity:.65;">M3E · UIAccess Sidecar</div>
+          <div style="font-size:11px;opacity:.68;">v0.4.1 · Sidecar UI</div>
         </div>
       </div>
 
-      <button class="nav-item" :class="{ active: activeTab === 'dashboard' }" @click="activeTab = 'dashboard'"><span>◫</span><span class="hide-col">控制台</span></button>
-      <button class="nav-item" :class="{ active: activeTab === 'appearance' }" @click="activeTab = 'appearance'"><span>🖼</span><span class="hide-col">壁纸与预设</span></button>
-      <button class="nav-item" :class="{ active: activeTab === 'hotkeys' }" @click="activeTab = 'hotkeys'"><span>⌨</span><span class="hide-col">快捷键</span></button>
-      <button class="nav-item" :class="{ active: activeTab === 'doctor' }" @click="activeTab = 'doctor'"><span>🛡</span><span class="hide-col">环境自检</span></button>
-      <button class="nav-item" :class="{ active: activeTab === 'diagnostics' }" @click="activeTab = 'diagnostics'"><span>⌘</span><span class="hide-col">诊断与日志</span></button>
+      <nav class="nav-list">
+        <button class="nav-item" :class="{ active: activeTab === 'dashboard' }" @click="activeTab = 'dashboard'">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <rect x="3" y="3" width="7" height="9" rx="2" /><rect x="14" y="3" width="7" height="5" rx="2" />
+            <rect x="14" y="12" width="7" height="9" rx="2" /><rect x="3" y="16" width="7" height="5" rx="2" />
+          </svg>
+          <span class="hide-col">控制台</span>
+        </button>
 
-      <div style="margin-top:auto;">
-        <button class="btn btn-ghost" style="width:100%;padding:8px;justify-content:center;" @click="collapsed = !collapsed">
-          <span>⇆</span><span class="hide-col">折叠边栏</span>
+        <button class="nav-item" :class="{ active: activeTab === 'appearance' }" @click="activeTab = 'appearance'">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <rect x="3" y="3" width="18" height="18" rx="3" /><circle cx="8.5" cy="8.5" r="1.5" /><path d="m21 15-5-5L5 21" />
+          </svg>
+          <span class="hide-col">壁纸与预设</span>
+        </button>
+
+        <button class="nav-item" :class="{ active: activeTab === 'hotkeys' }" @click="activeTab = 'hotkeys'">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <rect x="2" y="6" width="20" height="12" rx="2" /><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M8 14h8" />
+          </svg>
+          <span class="hide-col">快捷键</span>
+          <span v-if="hasHotkeyWarning" class="nav-badge warn hide-col" title="存在快捷键冲突或注册失败">!</span>
+        </button>
+
+        <button class="nav-item" :class="{ active: activeTab === 'doctor' }" @click="activeTab = 'doctor'; runDoctor()">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+          </svg>
+          <span class="hide-col">环境自检</span>
+          <span v-if="doctorChecks.length" class="nav-badge hide-col" :class="doctorPassCount === 4 ? 'ok' : 'warn'">
+            {{ doctorPassCount }}/4
+          </span>
+        </button>
+
+        <button class="nav-item" :class="{ active: activeTab === 'diagnostics' }" @click="activeTab = 'diagnostics'">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <polyline points="4 17 10 11 4 5" /><line x1="12" y1="19" x2="20" y2="19" />
+          </svg>
+          <span class="hide-col">诊断与日志</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="sidebar-footer-text hide-col">
+          <div>退出热键: <span class="kbd">{{ appState.hotkeyExit }}</span></div>
+          <div>架构: UIAccess Sidecar</div>
+        </div>
+        <button class="collapse-btn" @click="collapsed = !collapsed">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <rect x="3" y="3" width="18" height="18" rx="2" /><line x1="9" y1="3" x2="9" y2="21" />
+          </svg>
+          <span class="hide-col">折叠边栏</span>
         </button>
       </div>
     </aside>
@@ -265,10 +421,10 @@ onUnmounted(() => { window.removeEventListener('keydown', handleRecordKeydown, t
       <header class="topbar">
         <div>
           <h1 style="font-size:21px;font-weight:700;">
-            {{ activeTab === 'dashboard' ? '控制台' : activeTab === 'appearance' ? '壁纸与预设' : activeTab === 'hotkeys' ? '全局快捷键' : activeTab === 'doctor' ? '环境自检' : '诊断与日志' }}
+            {{ tabMeta[activeTab].title }}
           </h1>
-          <div style="font-size:12px;opacity:.68;margin-top:2px;">
-            {{ appState.running ? `核心引擎运行中 · Band ${appState.windowBand} · UIAccess=${appState.uiAccess ? 1 : 0}` : `核心引擎待机中 · 全局开关: ${appState.hotkeyToggle}` }}
+          <div style="font-size:12px;opacity:.72;margin-top:2px;">
+            {{ tabMeta[activeTab].subtitle }}
           </div>
         </div>
         <div style="display:flex;align-items:center;gap:10px;">
@@ -284,61 +440,82 @@ onUnmounted(() => { window.removeEventListener('keydown', handleRecordKeydown, t
         </div>
 
         <template v-if="activeTab === 'dashboard'">
-          <div class="card hero">
-            <div>
+          <div class="card hero hero-stacked">
+            <div class="hero-left">
               <h2 style="font-size:20px;font-weight:700;">
                 {{ appState.running ? (appState.testMode ? `隐私屏安全测试中（剩余 ${appState.remainingSec}s）` : '物理屏幕隐私遮罩已激活') : '物理屏幕隐私保护待命中' }}
               </h2>
-              <p style="font-size:13px;opacity:.8;margin-top:6px;">支持随时按 {{ appState.hotkeyToggle }} 一键开启/关闭；兼容的远程桌面可透过 WDA_EXCLUDEFROMCAPTURE 正常操控。</p>
+              <p style="font-size:13px;opacity:.82;margin-top:7px;">启动后将覆盖所有显示器（含虚拟屏）并屏蔽本地物理键鼠；兼容的远程桌面仍可正常观看与操作底层桌面。</p>
+              <div class="hero-meta">
+                <button
+                  type="button"
+                  class="meta-pill"
+                  :class="uiAccessPill.tone"
+                  @click="uiAccessPill.tone === 'warn' && (activeTab = 'doctor', runDoctor())"
+                >{{ uiAccessPill.text }}</button>
+                <span class="meta-pill" :class="wdaPill.tone">{{ wdaPill.text }}</span>
+                <span class="meta-pill">⚡ 配置 1s 热重载</span>
+              </div>
             </div>
-            <div style="display:flex;gap:10px;">
+            <div class="hero-actions">
               <button class="btn btn-tonal" :disabled="appState.running" @click="toggleOverlayCore('test')">⏱ {{ appState.testMode ? `倒计时 ${appState.remainingSec}s` : '10 秒安全测试' }}</button>
               <button class="btn" :class="appState.running ? 'btn-danger' : 'btn-primary'" @click="toggleOverlayCore('run')">
                 {{ appState.running ? `■ 退出隐私屏 (${appState.hotkeyExit})` : `▶ 启动隐私屏 (${appState.hotkeyToggle})` }}
               </button>
             </div>
           </div>
-
           <div class="card">
-            <div style="font-weight:700;font-size:15px;margin-bottom:12px;">快速场景预设</div>
+            <div class="card-header">
+              <div class="card-title">快速场景预设 <span class="card-sub">— 点击即热同步至 PrivacyHelper.cfg</span></div>
+            </div>
             <div class="presets-grid">
               <button class="preset-card" :class="{ selected: activePreset === 'unattended' }" @click="applyPreset('unattended')">
-                <div style="font-weight:700;font-size:13.5px;">🌑 纯黑无人值守</div>
-                <div style="font-size:12px;opacity:.72;margin-top:4px;">纯黑省电遮罩，全锁键鼠并隐藏光标</div>
+                <div class="preset-top">
+                  <span style="font-weight:700;font-size:13.5px;">🌑 纯黑无人值守</span>
+                  <span class="mini-tag">推荐</span>
+                </div>
+                <div style="font-size:12px;opacity:.75;margin-top:4px;line-height:1.45;">纯黑省电遮罩，全锁键鼠并隐藏光标</div>
               </button>
               <button class="preset-card" :class="{ selected: activePreset === 'wallpaper' }" @click="applyPreset('wallpaper')">
-                <div style="font-weight:700;font-size:13.5px;">🖼 壁纸伪装模式</div>
-                <div style="font-size:12px;opacity:.72;margin-top:4px;">显示自定义背景并动态匹配界面主题色</div>
+                <div class="preset-top">
+                  <span style="font-weight:700;font-size:13.5px;">🖼 壁纸伪装模式</span>
+                </div>
+                <div style="font-size:12px;opacity:.75;margin-top:4px;line-height:1.45;">显示自定义背景并动态匹配界面主题色</div>
               </button>
               <button class="preset-card" :class="{ selected: activePreset === 'peekonly' }" @click="applyPreset('peekonly')">
-                <div style="font-weight:700;font-size:13.5px;">👀 仅遮屏防窥</div>
-                <div style="font-size:12px;opacity:.72;margin-top:4px;">锁鼠标并隐藏光标，保留本地键盘操作</div>
+                <div class="preset-top">
+                  <span style="font-weight:700;font-size:13.5px;">👀 仅遮屏防窥</span>
+                </div>
+                <div style="font-size:12px;opacity:.75;margin-top:4px;line-height:1.45;">锁鼠标并隐藏光标，保留本地键盘操作</div>
               </button>
             </div>
           </div>
 
           <div class="dash-grid">
             <div class="card">
-              <div style="font-weight:700;font-size:15px;margin-bottom:12px;">输入隔离与光标控制</div>
+              <div class="card-header">
+                <div class="card-title">输入隔离与光标控制</div>
+                <span class="card-sub">支持运行中热键切换</span>
+              </div>
               <div class="tiles-grid">
                 <div class="tile">
                   <div style="display:flex;justify-content:space-between;align-items:center;">
                     <span style="font-weight:600;font-size:13.5px;">阻断本地鼠标</span>
                     <label class="switch"><input type="checkbox" :checked="appState.blockMouse" @change="(e: any) => setSwitch('mouse', e.target.checked)" /><span class="slider"></span></label>
                   </div>
-                  <div style="font-size:11.5px;opacity:.68;">{{ appState.hotkeyMouse }} · 拦截非注入事件</div>
+                  <div class="tile-sub">{{ appState.hotkeyMouse }} · 拦截非注入事件</div>
                 </div>
                 <div class="tile">
                   <div style="display:flex;justify-content:space-between;align-items:center;">
                     <span style="font-weight:600;font-size:13.5px;">阻断本地键盘</span>
                     <label class="switch"><input type="checkbox" :checked="appState.blockKeyboard" @change="(e: any) => setSwitch('keyboard', e.target.checked)" /><span class="slider"></span></label>
                   </div>
-                  <div style="font-size:11.5px;opacity:.68;">{{ appState.hotkeyKeyboard }} · 豁免控制热键</div>
+                  <div class="tile-sub">{{ appState.hotkeyKeyboard }} · 豁免控制热键</div>
                 </div>
                 <div class="tile wide">
                   <div>
                     <div style="font-weight:600;font-size:13.5px;">隐藏本地光标 ({{ appState.hotkeyCursor }})</div>
-                    <div style="font-size:11.5px;opacity:.68;">{{ appState.cursorMode === 'magnify' ? 'Magnification API（推荐）' : '⚠ replace 模式重连后可能隐藏远控光标' }}</div>
+                    <div class="tile-sub">{{ appState.cursorMode === 'magnify' ? 'Magnification API（推荐）' : '⚠ SetSystemCursor 透明替换 · 部分远控重连后光标可能消失' }}</div>
                   </div>
                   <div style="display:flex;align-items:center;gap:10px;">
                     <div class="segmented">
@@ -352,17 +529,40 @@ onUnmounted(() => { window.removeEventListener('keydown', handleRecordKeydown, t
             </div>
 
             <div class="card">
-              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
-                <span style="font-weight:700;font-size:15px;">真实多显示器拓扑预览</span>
+              <div class="card-header">
+                <div class="card-title">多显示器效果实时预览</div>
                 <div class="segmented">
                   <button class="seg-btn" :class="{ active: perspective === 'local' }" @click="perspective = 'local'">物理屏视角</button>
                   <button class="seg-btn" :class="{ active: perspective === 'remote' }" @click="perspective = 'remote'">远控端视角</button>
                 </div>
               </div>
-              <div class="topo-stage">
-                <div v-for="m in monitorLayout" :key="m.idx" class="topo-screen" :style="[m.style, perspective === 'remote' ? { background: 'linear-gradient(135deg,#1e293b,#0f172a)' } : {}]">
-                  <img v-if="perspective === 'local' && previewDataUrl" :src="previewDataUrl" alt="" />
-                  <span style="position:absolute;bottom:4px;left:5px;font-size:10px;background:rgba(0,0,0,0.65);color:#fff;padding:1px 5px;border-radius:4px;">{{ m.isPrimary ? '主屏' : '副屏' }} {{ m.width }}×{{ m.height }}</span>
+              <div class="monitor-stage">
+                <div ref="stageRef" class="topo-stage">
+                  <div v-for="m in monitorLayout" :key="m.idx" class="topo-screen" :style="m.style">
+                    <div class="monitor-desktop-sim" :class="{ visible: perspective === 'remote' }">
+                      <div class="fake-win"><div class="fake-line short"></div><div class="fake-line"></div><div class="fake-line"></div></div>
+                      <div class="fake-taskbar"></div>
+                    </div>
+                    <img v-if="perspective === 'local' && previewDataUrl" :src="previewDataUrl" alt="" />
+                    <svg
+                      v-if="m.isPrimary || (!hasPrimaryMonitor && m.idx === 0)"
+                      class="cursor-ghost"
+                      viewBox="0 0 16 22"
+                      fill="#fff"
+                      stroke="#000"
+                      stroke-width="1.2"
+                      :style="{ opacity: (perspective === 'remote' ? !(appState.hideCursor && appState.cursorMode === 'replace') : !appState.hideCursor) ? 1 : 0 }"
+                    >
+                      <polygon points="1,1 1,17 5,13 9,20 11,19 7,12 13,12" />
+                    </svg>
+                    <span class="monitor-label">{{ m.isPrimary ? '显示器 1' : '副屏' }} · {{ m.width }}×{{ m.height }}</span>
+                  </div>
+                </div>
+                <div style="display:flex;justify-content:space-between;font-size:11.5px;opacity:.74;gap:8px;flex-wrap:wrap;">
+                  <span v-if="appState.monitors.length > 0">
+                    {{ appState.monitors.length > 1 ? `已识别 ${appState.monitors.length} 台显示器 · 合并 ${virtualDesktopSize}` : `已识别 1 台显示器 · ${appState.monitors[0].width}×${appState.monitors[0].height}` }}
+                  </span>
+                  <span style="margin-left:auto;">{{ perspective === 'remote' ? '当前显示: 远控端视角 (WDA_EXCLUDEFROMCAPTURE)' : (previewDataUrl ? '当前显示: 本地遮罩 + 自定义壁纸' : '当前显示: 本地纯黑遮罩') }}</span>
                 </div>
               </div>
             </div>
@@ -391,7 +591,7 @@ onUnmounted(() => { window.removeEventListener('keydown', handleRecordKeydown, t
           </div>
           <div class="card">
             <div style="font-weight:700;font-size:15px;">界面背景底色（仅改变底色，保留原按钮质感）</div>
-            <div style="font-size:12px;opacity:.7;margin-top:3px;margin-bottom:12px;">选「随壁纸自动」会根据下方壁纸取色；其余 7 款为固定协调暗色底</div>
+            <div style="font-size:12px;opacity:.72;margin-top:3px;margin-bottom:12px;">选「随壁纸自动」会根据下方壁纸取色；其余 7 款为固定协调暗色底</div>
             <div style="display:flex;flex-wrap:wrap;gap:8px;">
               <button
                 v-for="bg in BG_PRESETS"
@@ -414,17 +614,23 @@ onUnmounted(() => { window.removeEventListener('keydown', handleRecordKeydown, t
 
         <template v-else-if="activeTab === 'hotkeys'">
           <div class="card hero">
-            <div>
+            <div class="hero-left">
               <h2 style="font-size:18px;font-weight:700;">自定义全局快捷键</h2>
-              <p style="font-size:12.5px;opacity:.8;margin-top:4px;">点击右侧按键胶囊后直接按下新组合键（需带 Ctrl 或 Alt，按 Esc 取消）。修改后 1 秒内热生效。</p>
+              <p style="font-size:12.5px;opacity:.82;margin-top:4px;">点击右侧按键胶囊后直接按下新组合键（需带 Ctrl 或 Alt，按 Esc 取消）。修改后 1 秒内热生效。</p>
             </div>
             <button class="btn btn-ghost" @click="resetDefaultHotkeys">↺ 恢复默认键位</button>
+          </div>
+          <div v-if="panelHkErr" class="card" style="padding:12px 18px;border-color:rgba(245,158,11,0.45);background:rgba(245,158,11,0.12);color:#fbbf24;font-size:13px;font-weight:600;">
+            ⚠ {{ panelHkErr }}
           </div>
           <div class="card" style="display:flex;flex-direction:column;gap:10px;">
             <div v-for="item in hotkeyItems" :key="item.key" style="display:flex;justify-content:space-between;align-items:center;padding:14px 16px;border-radius:18px;background:var(--m3-surface-high);border:1px solid var(--m3-outline);gap:12px;">
               <div>
-                <div style="font-weight:600;font-size:14px;">{{ item.title }}</div>
-                <div style="font-size:12px;opacity:.68;margin-top:2px;">{{ item.desc }}</div>
+                <div style="font-weight:600;font-size:14px;display:flex;align-items:center;gap:8px;">
+                  <span>{{ item.title }}</span>
+                  <span v-if="hotkeyConflicts.has(appState[item.key].trim().toLowerCase())" class="doc-badge fail">⚠ 热键冲突</span>
+                </div>
+                <div style="font-size:12px;opacity:.72;margin-top:2px;">{{ item.desc }}</div>
               </div>
               <button class="btn mono" :class="recordingKey === item.key ? 'btn-primary' : 'btn-tonal'" style="min-width:155px;justify-content:center;" @click="recordingKey = (recordingKey === item.key ? null : item.key)">
                 {{ recordingKey === item.key ? '请按下组合键...' : appState[item.key] }}
@@ -435,27 +641,24 @@ onUnmounted(() => { window.removeEventListener('keydown', handleRecordKeydown, t
 
         <template v-else-if="activeTab === 'doctor'">
           <div class="card hero">
-            <div>
+            <div class="hero-left">
               <h2 style="font-size:18px;font-weight:700;">UIAccess 环境与签名自检 (Doctor)</h2>
-              <p style="font-size:12.5px;opacity:.8;margin-top:4px;">需部署在受保护 Program Files 目录并完成本机受信任代码签名。</p>
+              <p style="font-size:12.5px;opacity:.82;margin-top:4px;">Windows 要求 uiAccess="true" 程序必须经过受信任证书签名并位于受保护目录，否则无法进入 Band 2 覆盖开始菜单与任务栏。</p>
             </div>
-            <div style="display:flex;gap:10px;">
+            <div class="hero-actions">
               <button class="btn btn-ghost" @click="runDoctor">重新检测</button>
               <button class="btn btn-primary" @click="runInstaller">⚡ 一键安装与签名</button>
             </div>
           </div>
-          <div class="card" v-if="doctor" style="display:flex;flex-direction:column;gap:10px;">
-            <div style="display:flex;justify-content:space-between;padding:12px;border-radius:16px;background:var(--m3-surface-high);">
-              <div><b>安装目录</b><div class="mono" style="font-size:12px;opacity:.7;">{{ doctor.exePath }}</div></div>
-              <span>{{ doctor.inProgramFiles ? '✅ 通过' : '❌ 需移入 Program Files' }}</span>
-            </div>
-            <div style="display:flex;justify-content:space-between;padding:12px;border-radius:16px;background:var(--m3-surface-high);">
-              <div><b>Authenticode 代码签名</b><div class="mono" style="font-size:12px;opacity:.7;">{{ doctor.signatureMessage }}</div></div>
-              <span>{{ doctor.signatureValid ? '✅ 有效' : '❌ 未签名或未信任' }}</span>
-            </div>
-            <div style="display:flex;justify-content:space-between;padding:12px;border-radius:16px;background:var(--m3-surface-high);">
-              <div><b>Windows 版本 (19041+)</b><div class="mono" style="font-size:12px;opacity:.7;">支持 WDA_EXCLUDEFROMCAPTURE</div></div>
-              <span>{{ doctor.windowsBuildOk ? '✅ 兼容' : '❌ 版本过低' }}</span>
+          <div class="card" v-if="doctor">
+            <div class="doctor-list">
+              <div v-for="row in doctorChecks" :key="row.title" class="doctor-row">
+                <div>
+                  <div style="font-size:13.5px;font-weight:700;">{{ row.title }}</div>
+                  <div class="mono" style="font-size:11.5px;opacity:.74;margin-top:3px;">{{ row.detail }}</div>
+                </div>
+                <span class="doc-badge" :class="row.ok ? 'pass' : 'fail'">{{ row.ok ? '✓ 通过' : '✕ 异常' }}</span>
+              </div>
             </div>
           </div>
         </template>
