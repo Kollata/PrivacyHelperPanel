@@ -13,7 +13,7 @@ function Run([string]$exe, [string[]]$arguments) {
 
 # 1. Pre-flight checks
 $files = @(
-    "PrivacyHelper_en.cpp", "PrivacyHelper.cfg", "install_privacyhelper.ps1",
+    "PrivacyHelper_en.cpp", "PrivacyHelper.cfg", "install_privacyhelper.ps1", "Install_PrivacyHelper.bat",
     "README.md", "README-ZH.md", "LICENSE", "release.ps1",
     "docs/release-notes/$Version-en.md", "docs/release-notes/$Version-zh.md"
 )
@@ -50,7 +50,7 @@ try {
 $panelExe = Join-Path $PSScriptRoot "panel\src-tauri\target\release\privacyhelper-panel.exe"
 if (-not (Test-Path $panelExe)) { throw "Panel binary not found: $panelExe" }
 Copy-Item $panelExe (Join-Path $pkg "PrivacyHelperPanel.exe") -Force
-Copy-Item "PrivacyHelper.cfg", "install_privacyhelper.ps1", "LICENSE" $pkg
+Copy-Item "PrivacyHelper.cfg", "install_privacyhelper.ps1", "Install_PrivacyHelper.bat", "LICENSE" $pkg
 
 $zip = Join-Path $dist "PrivacyHelperPanel-$Version-Windows-x64.zip"
 Compress-Archive -Path "$pkg\*" -DestinationPath $zip -Force

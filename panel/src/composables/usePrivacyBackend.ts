@@ -35,6 +35,7 @@ export const appState = reactive({
 export const pollingOptions = reactive({ fetchLogs: false, paused: false });
 let timer: number | null = null;
 let mutating = false;
+let refreshing = false;
 let monitorTick = 0;
 
 function applyIpcSnapshot(res: any) {
@@ -66,37 +67,42 @@ export async function saveCurrentConfig() {
   });
 }
 
-export async function refreshStatus() {
-  if (mutating || pollingOptions.paused) return;
-  const cfg: any = await invoke('read_config');
-  appState.image = cfg.image;
-  appState.hotkeyToggle = cfg.hotkeyToggle || DEFAULT_HOTKEYS.hotkeyToggle;
-  appState.hotkeyExit = cfg.hotkeyExit || DEFAULT_HOTKEYS.hotkeyExit;
-  appState.hotkeyMouse = cfg.hotkeyMouse || DEFAULT_HOTKEYS.hotkeyMouse;
-  appState.hotkeyKeyboard = cfg.hotkeyKeyboard || DEFAULT_HOTKEYS.hotkeyKeyboard;
-  appState.hotkeyCursor = cfg.hotkeyCursor || DEFAULT_HOTKEYS.hotkeyCursor;
-
+export async function refreshStatus(force = false) {
+  if (mutating || refreshing || (!force && pollingOptions.paused)) return;
+  refreshing = true;
   try {
-    const res: any = await invoke('send_ipc', { cmd: 'STATUS' });
-    applyIpcSnapshot(res);
-  } catch {
-    appState.running = false;
-    appState.testMode = false;
-    appState.remainingSec = 0;
-    appState.blockMouse = Boolean(cfg.blockMouse);
-    appState.blockKeyboard = Boolean(cfg.blockKeyboard);
-    appState.hideCursor = Boolean(cfg.hideCursor);
-    appState.cursorMode = cfg.cursorMode === 'replace' ? 'replace' : 'magnify';
-  }
-  if (pollingOptions.fetchLogs) {
-    appState.logs = await invoke('read_log_tail', { maxLines: 100 });
-  }
-  monitorTick = (monitorTick + 1) % 2;
-  if (monitorTick === 0) {
-    const nextMonitors = await invoke<MonitorItem[]>('get_monitors').catch(() => null);
-    if (nextMonitors && JSON.stringify(nextMonitors) !== JSON.stringify(appState.monitors)) {
-      appState.monitors = nextMonitors;
+    const cfg: any = await invoke('read_config');
+    appState.image = cfg.image;
+    appState.hotkeyToggle = cfg.hotkeyToggle || DEFAULT_HOTKEYS.hotkeyToggle;
+    appState.hotkeyExit = cfg.hotkeyExit || DEFAULT_HOTKEYS.hotkeyExit;
+    appState.hotkeyMouse = cfg.hotkeyMouse || DEFAULT_HOTKEYS.hotkeyMouse;
+    appState.hotkeyKeyboard = cfg.hotkeyKeyboard || DEFAULT_HOTKEYS.hotkeyKeyboard;
+    appState.hotkeyCursor = cfg.hotkeyCursor || DEFAULT_HOTKEYS.hotkeyCursor;
+
+    try {
+      const res: any = await invoke('send_ipc', { cmd: 'STATUS' });
+      applyIpcSnapshot(res);
+    } catch {
+      appState.running = false;
+      appState.testMode = false;
+      appState.remainingSec = 0;
+      appState.blockMouse = Boolean(cfg.blockMouse);
+      appState.blockKeyboard = Boolean(cfg.blockKeyboard);
+      appState.hideCursor = Boolean(cfg.hideCursor);
+      appState.cursorMode = cfg.cursorMode === 'replace' ? 'replace' : 'magnify';
     }
+    if (pollingOptions.fetchLogs) {
+      appState.logs = await invoke('read_log_tail', { maxLines: 100 });
+    }
+    monitorTick = (monitorTick + 1) % 2;
+    if (monitorTick === 0 || !appState.monitors.length) {
+      const nextMonitors = await invoke<MonitorItem[]>('get_monitors').catch(() => null);
+      if (nextMonitors && JSON.stringify(nextMonitors) !== JSON.stringify(appState.monitors)) {
+        appState.monitors = nextMonitors;
+      }
+    }
+  } finally {
+    refreshing = false;
   }
 }
 
@@ -111,7 +117,7 @@ export async function toggleOverlayCore(mode: 'run' | 'test' = 'run') {
       await invoke('launch_core', { mode });
     }
   } finally { mutating = false; }
-  setTimeout(refreshStatus, 280);
+  setTimeout(() => refreshStatus(true), 280);
 }
 
 export async function setSwitch(kind: 'mouse' | 'keyboard' | 'cursor', target: boolean) {
@@ -141,11 +147,37 @@ export async function setCursorModeValue(mode: 'magnify' | 'replace') {
   } finally { mutating = false; }
 }
 
-export function usePrivacyPolling() {
+export function usePrivacyPolling(opts: { startPaused?: boolean; pauseOnHidden?: boolean } = {}) {
+  const onVisibility = () => {
+    if (!opts.pauseOnHidden) return;
+    if (document.hidden) {
+      pollingOptions.paused = true;
+    } else {
+      pollingOptions.paused = false;
+      refreshStatus(true);
+    }
+  };
+
   onMounted(async () => {
-    appState.monitors = await invoke('get_monitors');
-    await refreshStatus();
-    timer = window.setInterval(refreshStatus, 800);
+    if (opts.startPaused) {
+      pollingOptions.paused = true;
+    } else if (opts.pauseOnHidden && document.hidden) {
+      pollingOptions.paused = true;
+    }
+    if (!pollingOptions.paused) {
+      appState.monitors = await invoke('get_monitors');
+      await refreshStatus(true);
+    }
+    if (opts.pauseOnHidden) {
+      document.addEventListener('visibilitychange', onVisibility);
+    }
+    timer = window.setInterval(() => { void refreshStatus(); }, 800);
   });
-  onUnmounted(() => { if (timer) clearInterval(timer); });
+
+  onUnmounted(() => {
+    if (timer) clearInterval(timer);
+    if (opts.pauseOnHidden) {
+      document.removeEventListener('visibilitychange', onVisibility);
+    }
+  });
 }

@@ -4,7 +4,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { appState, pollingOptions, refreshStatus, usePrivacyPolling, toggleOverlayCore, setSwitch } from './composables/usePrivacyBackend';
 import { applyBgPreset } from './composables/useDynamicTheme';
 
-usePrivacyPolling();
+usePrivacyPolling({ startPaused: true });
 watch(() => appState.image, (img) => applyBgPreset(undefined, img), { immediate: true });
 
 function syncThemeFromStorage() {
@@ -17,16 +17,20 @@ function onStorage(e: StorageEvent) {
   if (e.key === 'ph_bg_preset' || e.key === 'ph_theme') syncThemeFromStorage();
 }
 
+function onBlur() { pollingOptions.paused = true; }
+function onFocus() { pollingOptions.paused = false; void refreshStatus(true); }
+
 onMounted(() => {
   document.documentElement.classList.add('tray-mode');
   syncThemeFromStorage();
-  pollingOptions.paused = false;
   window.addEventListener('storage', onStorage);
-  window.addEventListener('blur', () => { pollingOptions.paused = true; });
-  window.addEventListener('focus', () => { pollingOptions.paused = false; refreshStatus(); });
+  window.addEventListener('blur', onBlur);
+  window.addEventListener('focus', onFocus);
 });
 onUnmounted(() => {
   window.removeEventListener('storage', onStorage);
+  window.removeEventListener('blur', onBlur);
+  window.removeEventListener('focus', onFocus);
 });
 
 async function restoreCursor() { await invoke('launch_core', { mode: 'restorecursor' }); }

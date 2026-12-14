@@ -6,9 +6,13 @@ import { open } from '@tauri-apps/plugin-dialog';
 import {
   appState, pollingOptions, refreshStatus, DEFAULT_HOTKEYS, usePrivacyPolling, saveCurrentConfig, toggleOverlayCore, setSwitch, setCursorModeValue, type DoctorStatus,
 } from './composables/usePrivacyBackend';
-import { BG_PRESETS, bgPresetId, currentHue, previewDataUrl, applyBgPreset, loadPreviewAndTheme } from './composables/useDynamicTheme';
+import {
+  BG_PRESETS, bgPresetId, currentHue, previewDataUrl, localWallHistory, remoteWallpaper,
+  applyBgPreset, loadPreviewAndTheme, removeLocalWallHistory, pruneLocalWallHistory, refreshRemoteDesktopWallpaper,
+  type LocalWallHistoryItem,
+} from './composables/useDynamicTheme';
 
-usePrivacyPolling();
+usePrivacyPolling({ pauseOnHidden: true });
 
 type TabName = 'dashboard' | 'appearance' | 'hotkeys' | 'doctor' | 'diagnostics';
 type HotkeyField = 'hotkeyToggle' | 'hotkeyExit' | 'hotkeyMouse' | 'hotkeyKeyboard' | 'hotkeyCursor';
@@ -36,6 +40,7 @@ const activePreset = computed<'unattended' | 'wallpaper' | 'peekonly' | null>(()
 });
 const doctor = ref<DoctorStatus | null>(null);
 const toastMsg = ref('');
+let toastTimer: number | null = null;
 const recordingKey = ref<HotkeyField | null>(null);
 const panelHkErr = ref('');
 
@@ -47,12 +52,34 @@ function toggleTheme() {
   getCurrentWindow().setTheme(theme.value).catch(() => {});
 }
 function showToast(msg: string) {
+  if (toastTimer) clearTimeout(toastTimer);
   toastMsg.value = msg;
-  setTimeout(() => (toastMsg.value = ''), 3200);
+  toastTimer = window.setTimeout(() => { toastMsg.value = ''; toastTimer = null; }, 3200);
 }
 
 watch(() => appState.image, (val) => { loadPreviewAndTheme(val); }, { immediate: true });
-watch(activeTab, (tab) => { pollingOptions.fetchLogs = (tab === 'diagnostics'); if (tab === 'diagnostics') refreshStatus(); });
+watch(activeTab, (tab) => {
+  pollingOptions.fetchLogs = (tab === 'diagnostics');
+  if (tab === 'diagnostics') void refreshStatus(true);
+  if (tab === 'dashboard') void refreshRemoteDesktopWallpaper();
+  if (tab === 'appearance') void pruneLocalWallHistory();
+});
+
+const remoteDesktopStyle = computed(() => {
+  const rw = remoteWallpaper.value;
+  if (rw.kind === 'image' && rw.thumb) {
+    return { backgroundImage: `url(${rw.thumb})`, backgroundSize: 'cover', backgroundPosition: 'center' };
+  }
+  if (rw.kind === 'color' && rw.color) {
+    return { background: rw.color };
+  }
+  return {};
+});
+
+function switchPerspective(mode: 'local' | 'remote') {
+  perspective.value = mode;
+  if (mode === 'remote') void refreshRemoteDesktopWallpaper();
+}
 
 const stageRef = ref<HTMLElement | null>(null);
 const stageSize = ref({ w: 380, h: 152 });
@@ -206,6 +233,22 @@ async function selectBuiltinWall(w: typeof presetWalls[number]) {
   showToast(`已切换「${w.name}」`);
 }
 
+async function selectHistoryWall(hw: LocalWallHistoryItem) {
+  const alive = await invoke<string[]>('check_files_exist', { paths: [hw.path] }).catch(() => [] as string[]);
+  if (!alive.length) {
+    removeLocalWallHistory(hw.path);
+    if (appState.image.toLowerCase() === hw.path.toLowerCase()) {
+      appState.image = '';
+      await saveCurrentConfig();
+    }
+    showToast(`「${hw.name}」已在电脑中被删除或移动，已从预设移除`);
+    return;
+  }
+  appState.image = hw.path;
+  await saveCurrentConfig();
+  showToast(`已切换本机壁纸「${hw.name}」`);
+}
+
 async function applyPreset(name: 'unattended' | 'wallpaper' | 'peekonly') {
   if (name === 'unattended') {
     await setSwitch('mouse', true);
@@ -236,7 +279,7 @@ async function pickWallpaper() {
   if (typeof file === 'string') {
     appState.image = file;
     await saveCurrentConfig();
-    showToast('已更新壁纸并提取动态主题色');
+    showToast('已更新壁纸并加入历史预设');
   }
 }
 async function clearWallpaper() { appState.image = ''; await saveCurrentConfig(); }
@@ -324,7 +367,7 @@ async function resetDefaultHotkeys() {
 
 async function runDoctor() { doctor.value = await invoke<DoctorStatus>('check_doctor'); }
 async function runInstaller() {
-  try { await invoke('run_elevated_installer'); showToast('已请求管理员权限执行安装与签名'); }
+  try { await invoke('run_elevated_installer'); showToast('已请求管理员权限执行安装与签名，完成后请从桌面快捷方式重启面板'); }
   catch (e: any) { showToast(String(e)); }
 }
 async function runTool(mode: 'mousetest' | 'keyboardtest' | 'restorecursor') {
@@ -334,15 +377,28 @@ async function runTool(mode: 'mousetest' | 'keyboardtest' | 'restorecursor') {
   } catch (e: any) { showToast(String(e)); }
 }
 
+function onVisChange() {
+  if (!document.hidden) {
+    void refreshRemoteDesktopWallpaper();
+    void pruneLocalWallHistory();
+  }
+}
+
 onMounted(async () => {
   const savedTheme = localStorage.getItem('ph_theme') as 'dark' | 'light' | null;
   if (savedTheme) { theme.value = savedTheme; document.documentElement.setAttribute('data-theme', savedTheme); getCurrentWindow().setTheme(savedTheme).catch(() => {}); }
   applyBgPreset(undefined, appState.image);
   window.addEventListener('keydown', handleRecordKeydown, true);
-  runDoctor();
+  document.addEventListener('visibilitychange', onVisChange);
+  void runDoctor();
+  void refreshRemoteDesktopWallpaper(true);
+  void pruneLocalWallHistory();
   panelHkErr.value = await invoke<string>('get_panel_hotkey_error');
 });
-onUnmounted(() => { window.removeEventListener('keydown', handleRecordKeydown, true); });
+onUnmounted(() => {
+  window.removeEventListener('keydown', handleRecordKeydown, true);
+  document.removeEventListener('visibilitychange', onVisChange);
+});
 </script>
 
 <template>
@@ -357,7 +413,7 @@ onUnmounted(() => { window.removeEventListener('keydown', handleRecordKeydown, t
         </div>
         <div class="hide-col">
           <div style="font-weight:700;font-size:14.5px;">PrivacyHelper</div>
-          <div style="font-size:11px;opacity:.68;">v0.4.1 · Sidecar UI</div>
+          <div style="font-size:11px;opacity:.68;">v0.4.2 · Sidecar UI</div>
         </div>
       </div>
 
@@ -440,6 +496,17 @@ onUnmounted(() => { window.removeEventListener('keydown', handleRecordKeydown, t
         </div>
 
         <template v-if="activeTab === 'dashboard'">
+          <div
+            v-if="doctor && (!doctor.inProgramFiles || !doctor.signatureValid)"
+            class="card"
+            style="padding:12px 18px;border-color:rgba(245,158,11,0.45);background:rgba(245,158,11,0.12);display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;"
+          >
+            <div style="font-size:12.5px;line-height:1.45;">
+              <strong style="color:#f59e0b;">⚠ 尚未安装到受保护目录或缺少本地签名：</strong>
+              <span style="opacity:.88;">直接运行无法覆盖任务栏与开始菜单，点击右侧按钮可自动部署并创建桌面快捷方式。</span>
+            </div>
+            <button class="btn btn-primary" style="padding:7px 14px;font-size:12.5px;flex-shrink:0;" @click="runInstaller">⚡ 一键安装与签名</button>
+          </div>
           <div class="card hero hero-stacked">
             <div class="hero-left">
               <h2 style="font-size:20px;font-weight:700;">
@@ -532,14 +599,14 @@ onUnmounted(() => { window.removeEventListener('keydown', handleRecordKeydown, t
               <div class="card-header">
                 <div class="card-title">多显示器效果实时预览</div>
                 <div class="segmented">
-                  <button class="seg-btn" :class="{ active: perspective === 'local' }" @click="perspective = 'local'">物理屏视角</button>
-                  <button class="seg-btn" :class="{ active: perspective === 'remote' }" @click="perspective = 'remote'">远控端视角</button>
+                  <button class="seg-btn" :class="{ active: perspective === 'local' }" @click="switchPerspective('local')">物理屏视角</button>
+                  <button class="seg-btn" :class="{ active: perspective === 'remote' }" @click="switchPerspective('remote')">远控端视角</button>
                 </div>
               </div>
               <div class="monitor-stage">
                 <div ref="stageRef" class="topo-stage">
                   <div v-for="m in monitorLayout" :key="m.idx" class="topo-screen" :style="m.style">
-                    <div class="monitor-desktop-sim" :class="{ visible: perspective === 'remote' }">
+                    <div class="monitor-desktop-sim" :class="{ visible: perspective === 'remote' }" :style="remoteDesktopStyle">
                       <div class="fake-win"><div class="fake-line short"></div><div class="fake-line"></div><div class="fake-line"></div></div>
                       <div class="fake-taskbar"></div>
                     </div>
@@ -562,7 +629,9 @@ onUnmounted(() => { window.removeEventListener('keydown', handleRecordKeydown, t
                   <span v-if="appState.monitors.length > 0">
                     {{ appState.monitors.length > 1 ? `已识别 ${appState.monitors.length} 台显示器 · 合并 ${virtualDesktopSize}` : `已识别 1 台显示器 · ${appState.monitors[0].width}×${appState.monitors[0].height}` }}
                   </span>
-                  <span style="margin-left:auto;">{{ perspective === 'remote' ? '当前显示: 远控端视角 (WDA_EXCLUDEFROMCAPTURE)' : (previewDataUrl ? '当前显示: 本地遮罩 + 自定义壁纸' : '当前显示: 本地纯黑遮罩') }}</span>
+                  <span style="margin-left:auto;">
+                    {{ perspective === 'remote' ? (remoteWallpaper.kind === 'image' ? '当前显示: 远控端视角 · 本机桌面壁纸' : '当前显示: 远控端视角 (WDA_EXCLUDEFROMCAPTURE)') : (previewDataUrl ? '当前显示: 本地遮罩 + 自定义壁纸' : '当前显示: 本地纯黑遮罩') }}
+                  </span>
                 </div>
               </div>
             </div>
@@ -587,11 +656,24 @@ onUnmounted(() => { window.removeEventListener('keydown', handleRecordKeydown, t
                 <img :src="w.thumb" :alt="w.name" />
                 <div class="wall-name">{{ w.name }}</div>
               </div>
+              <div
+                v-for="hw in localWallHistory"
+                :key="hw.path"
+                class="wall-item"
+                :class="{ active: appState.image.toLowerCase() === hw.path.toLowerCase() }"
+                :title="hw.path"
+                @click="selectHistoryWall(hw)"
+              >
+                <img :src="hw.thumb" :alt="hw.name" />
+                <span class="wall-tag">本机</span>
+                <button type="button" class="wall-del" title="从历史预设移除" @click.stop="removeLocalWallHistory(hw.path)">×</button>
+                <div class="wall-name">{{ hw.name }}</div>
+              </div>
             </div>
           </div>
           <div class="card">
             <div style="font-weight:700;font-size:15px;">界面背景底色（仅改变底色，保留原按钮质感）</div>
-            <div style="font-size:12px;opacity:.72;margin-top:3px;margin-bottom:12px;">选「随壁纸自动」会根据下方壁纸取色；其余 7 款为固定协调暗色底</div>
+            <div style="font-size:12px;opacity:.72;margin-top:3px;margin-bottom:12px;">选「随壁纸自动」会根据下方壁纸取色；其余 9 款为固定协调暗色底</div>
             <div style="display:flex;flex-wrap:wrap;gap:8px;">
               <button
                 v-for="bg in BG_PRESETS"

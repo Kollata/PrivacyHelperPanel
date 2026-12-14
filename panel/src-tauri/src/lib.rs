@@ -1,17 +1,14 @@
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
-use std::path::PathBuf;
-use std::process::Command;
+use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{
     menu::{MenuBuilder, MenuItemBuilder},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     Manager, PhysicalPosition, WindowEvent,
 };
-
-#[cfg(target_os = "windows")]
-use std::os::windows::process::CommandExt;
 
 const PIPE_PATH: &str = r"\\.\pipe\PrivacyHelperIPC";
 
@@ -55,6 +52,24 @@ pub struct DoctorStatus {
     pub signature_message: String, pub windows_build_ok: bool,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopWallpaperPayload {
+    pub changed: bool,
+    pub kind: String,
+    pub data_url: String,
+    pub color: String,
+    pub signature: String,
+}
+
+struct ConfigCache {
+    path: PathBuf,
+    modified: Option<SystemTime>,
+    len: u64,
+    cfg: PrivacyConfig,
+}
+static CFG_CACHE: OnceLock<Mutex<Option<ConfigCache>>> = OnceLock::new();
+
 fn app_dir() -> PathBuf {
     std::env::current_exe()
         .ok()
@@ -68,7 +83,7 @@ fn core_exe_path() -> PathBuf {
 }
 
 fn exe_cfg_path() -> PathBuf {
-    core_exe_path().parent().unwrap_or_else(|| std::path::Path::new(r"C:\Program Files\PrivacyHelper")).join("PrivacyHelper.cfg")
+    core_exe_path().parent().unwrap_or_else(|| Path::new(r"C:\Program Files\PrivacyHelper")).join("PrivacyHelper.cfg")
 }
 
 fn user_cfg_path() -> PathBuf {
@@ -134,11 +149,24 @@ fn send_ipc(cmd: String) -> Result<serde_json::Value, String> {
 #[tauri::command(async)]
 fn read_config() -> PrivacyConfig {
     let path = if user_cfg_path().exists() { user_cfg_path() } else { exe_cfg_path() };
+    let meta = fs::metadata(&path).ok();
+    let modified = meta.as_ref().and_then(|m| m.modified().ok());
+    let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+
+    let cache_lock = CFG_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache_lock.lock() {
+        if let Some(cached) = guard.as_ref() {
+            if cached.path == path && cached.modified.is_some() && cached.modified == modified && cached.len == len {
+                return cached.cfg.clone();
+            }
+        }
+    }
+
     let mut cfg = PrivacyConfig {
         hide_cursor: true, cursor_mode: "magnify".into(), block_mouse: true, block_keyboard: true, image: String::new(),
         hotkey_toggle: def_toggle(), hotkey_exit: def_exit(), hotkey_mouse: def_mouse(), hotkey_keyboard: def_keyboard(), hotkey_cursor: def_cursor(),
     };
-    if let Ok(content) = fs::read_to_string(path) {
+    if let Ok(content) = fs::read_to_string(&path) {
         let clean = content.trim_start_matches('\u{feff}');
         for line in clean.lines() {
             let trimmed = line.trim();
@@ -165,6 +193,10 @@ fn read_config() -> PrivacyConfig {
             }
         }
     }
+
+    if let Ok(mut guard) = cache_lock.lock() {
+        *guard = Some(ConfigCache { path, modified, len, cfg: cfg.clone() });
+    }
     cfg
 }
 
@@ -186,7 +218,19 @@ fn write_config(cfg: PrivacyConfig) -> Result<(), String> {
     ];
     if !cfg.image.trim().is_empty() { lines.push(format!("image={}", cfg.image.trim())); }
     else { lines.push("# image=".to_string()); }
-    fs::write(target, lines.join("\r\n")).map_err(|e| e.to_string())
+    fs::write(&target, lines.join("\r\n")).map_err(|e| e.to_string())?;
+
+    let meta = fs::metadata(&target).ok();
+    let cache_lock = CFG_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = cache_lock.lock() {
+        *guard = Some(ConfigCache {
+            path: target,
+            modified: meta.as_ref().and_then(|m| m.modified().ok()),
+            len: meta.as_ref().map(|m| m.len()).unwrap_or(0),
+            cfg,
+        });
+    }
+    Ok(())
 }
 
 fn encode_base64(input: &[u8]) -> String {
@@ -226,6 +270,21 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+fn detect_image_mime(bytes: &[u8], path: &Path) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) { return Some("image/png"); }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) { return Some("image/jpeg"); }
+    if bytes.starts_with(b"BM") { return Some("image/bmp"); }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" { return Some("image/webp"); }
+    let ext = path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).unwrap_or_default();
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "bmp" => Some("image/bmp"),
+        "webp" => Some("image/webp"),
+        _ => None,
+    }
+}
+
 #[tauri::command(async)]
 fn read_image_preview(path: String) -> Result<String, String> {
     let trimmed = path.trim();
@@ -253,6 +312,72 @@ fn save_preset_wallpaper(id: String, base64_png: String) -> Result<String, Strin
     let clean = base64_png.split(',').last().unwrap_or(&base64_png);
     fs::write(&target, decode_base64(clean)?).map_err(|e| e.to_string())?;
     Ok(target.to_string_lossy().to_string())
+}
+
+#[tauri::command(async)]
+fn check_files_exist(paths: Vec<String>) -> Vec<String> {
+    paths.into_iter().filter(|p| !p.trim().is_empty() && Path::new(p).is_file()).collect()
+}
+
+#[tauri::command(async)]
+fn get_desktop_wallpaper(cached_sig: Option<String>) -> DesktopWallpaperPayload {
+    #[cfg(target_os = "windows")]
+    {
+        use core::ffi::c_void;
+        #[link(name = "user32")]
+        extern "system" {
+            fn SystemParametersInfoW(ui_action: u32, ui_param: u32, pv_param: *mut c_void, f_win_ini: u32) -> i32;
+            fn GetSysColor(n_index: i32) -> u32;
+        }
+        const SPI_GETDESKWALLPAPER: u32 = 0x0073;
+        const COLOR_DESKTOP: i32 = 1;
+
+        let mut buf = [0u16; 512];
+        let ok = unsafe { SystemParametersInfoW(SPI_GETDESKWALLPAPER, buf.len() as u32, buf.as_mut_ptr() as *mut c_void, 0) };
+        let wall_path = if ok != 0 {
+            let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            String::from_utf16_lossy(&buf[..end]).trim().to_string()
+        } else {
+            String::new()
+        };
+
+        if !wall_path.is_empty() {
+            let p = Path::new(&wall_path);
+            if let Ok(meta) = fs::metadata(p) {
+                if meta.is_file() && meta.len() <= 25 * 1024 * 1024 {
+                    let mtime = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
+                    let sig = format!("img:{}|{}|{}", wall_path, mtime, meta.len());
+                    if cached_sig.as_deref() == Some(sig.as_str()) {
+                        return DesktopWallpaperPayload { changed: false, kind: "image".into(), data_url: String::new(), color: String::new(), signature: sig };
+                    }
+                    if let Ok(bytes) = fs::read(p) {
+                        if let Some(mime) = detect_image_mime(&bytes, p) {
+                            return DesktopWallpaperPayload {
+                                changed: true,
+                                kind: "image".into(),
+                                data_url: format!("data:{};base64,{}", mime, encode_base64(&bytes)),
+                                color: String::new(),
+                                signature: sig,
+                            };
+                        }
+                    }
+                }
+            }
+        }
+
+        let cref = unsafe { GetSysColor(COLOR_DESKTOP) };
+        let hex = format!("#{:02X}{:02X}{:02X}", cref & 0xFF, (cref >> 8) & 0xFF, (cref >> 16) & 0xFF);
+        let sig = format!("color:{}", hex);
+        if cached_sig.as_deref() == Some(sig.as_str()) {
+            return DesktopWallpaperPayload { changed: false, kind: "color".into(), data_url: String::new(), color: hex, signature: sig };
+        }
+        DesktopWallpaperPayload { changed: true, kind: "color".into(), data_url: String::new(), color: hex, signature: sig }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = cached_sig;
+        DesktopWallpaperPayload { changed: false, kind: "none".into(), data_url: String::new(), color: String::new(), signature: String::new() }
+    }
 }
 
 #[tauri::command]
@@ -284,33 +409,138 @@ fn read_log_tail(max_lines: usize) -> Vec<String> {
     lines
 }
 
+#[cfg(target_os = "windows")]
+fn verify_authenticode_native(path: &str) -> (bool, String) {
+    use core::ffi::c_void;
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::null_mut;
+
+    #[repr(C)]
+    struct Guid { data1: u32, data2: u16, data3: u16, data4: [u8; 8] }
+
+    #[repr(C)]
+    struct WinTrustFileInfo {
+        cb_struct: u32,
+        pcwsz_file_path: *const u16,
+        h_file: *mut c_void,
+        pg_known_subject: *mut Guid,
+    }
+
+    #[repr(C)]
+    struct WinTrustData {
+        cb_struct: u32,
+        p_policy_callback_data: *mut c_void,
+        p_sip_client_data: *mut c_void,
+        dw_ui_choice: u32,
+        fdw_revocation_checks: u32,
+        dw_union_choice: u32,
+        p_file: *mut WinTrustFileInfo,
+        dw_state_action: u32,
+        h_wvt_state_data: *mut c_void,
+        pwsz_url_reference: *const u16,
+        dw_prov_flags: u32,
+        dw_ui_context: u32,
+        p_signature_settings: *mut c_void,
+    }
+
+    #[link(name = "wintrust")]
+    extern "system" {
+        fn WinVerifyTrust(hwnd: *mut c_void, pg_action_id: *const Guid, p_wvt_data: *mut c_void) -> i32;
+    }
+
+    const INVALID_HANDLE_VALUE: *mut c_void = (-1isize) as *mut c_void;
+    const WTD_UI_NONE: u32 = 2;
+    const WTD_REVOKE_NONE: u32 = 0;
+    const WTD_CHOICE_FILE: u32 = 1;
+    const WTD_STATEACTION_VERIFY: u32 = 1;
+    const WTD_STATEACTION_CLOSE: u32 = 2;
+    const WTD_REVOCATION_CHECK_NONE: u32 = 0x0000_0010;
+    const ACTION_VERIFY_V2: Guid = Guid {
+        data1: 0x00AA_C56B,
+        data2: 0xCD44,
+        data3: 0x11d0,
+        data4: [0x8C, 0xC2, 0x00, 0xC0, 0x4F, 0xC2, 0x95, 0xEE],
+    };
+
+    let wide: Vec<u16> = OsStr::new(path).encode_wide().chain(std::iter::once(0)).collect();
+    let mut file_info = WinTrustFileInfo {
+        cb_struct: std::mem::size_of::<WinTrustFileInfo>() as u32,
+        pcwsz_file_path: wide.as_ptr(),
+        h_file: null_mut(),
+        pg_known_subject: null_mut(),
+    };
+    let mut wvt = WinTrustData {
+        cb_struct: std::mem::size_of::<WinTrustData>() as u32,
+        p_policy_callback_data: null_mut(),
+        p_sip_client_data: null_mut(),
+        dw_ui_choice: WTD_UI_NONE,
+        fdw_revocation_checks: WTD_REVOKE_NONE,
+        dw_union_choice: WTD_CHOICE_FILE,
+        p_file: &mut file_info,
+        dw_state_action: WTD_STATEACTION_VERIFY,
+        h_wvt_state_data: null_mut(),
+        pwsz_url_reference: null_mut(),
+        dw_prov_flags: WTD_REVOCATION_CHECK_NONE,
+        dw_ui_context: 0,
+        p_signature_settings: null_mut(),
+    };
+
+    let status = unsafe { WinVerifyTrust(INVALID_HANDLE_VALUE, &ACTION_VERIFY_V2, &mut wvt as *mut _ as *mut c_void) };
+    wvt.dw_state_action = WTD_STATEACTION_CLOSE;
+    unsafe { WinVerifyTrust(INVALID_HANDLE_VALUE, &ACTION_VERIFY_V2, &mut wvt as *mut _ as *mut c_void); }
+
+    match status as u32 {
+        0 => (true, "Valid (签名受信任)".into()),
+        0x800B_0100 => (false, "NotSigned (文件未签名)".into()),
+        0x800B_0109 => (false, "UntrustedRoot (根证书未受信任)".into()),
+        0x800B_0101 => (false, "Expired (签名证书已过期)".into()),
+        0x8009_6010 => (false, "HashMismatch (文件校验不匹配)".into()),
+        code => (false, format!("Invalid (WinVerifyTrust: 0x{:08X})", code)),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn get_windows_build_native() -> u32 {
+    #[repr(C)]
+    struct OsVersionInfoW {
+        dw_os_version_info_size: u32,
+        dw_major_version: u32,
+        dw_minor_version: u32,
+        dw_build_number: u32,
+        dw_platform_id: u32,
+        sz_csd_version: [u16; 128],
+    }
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn RtlGetVersion(lp_version_information: *mut OsVersionInfoW) -> i32;
+    }
+    let mut info = OsVersionInfoW {
+        dw_os_version_info_size: std::mem::size_of::<OsVersionInfoW>() as u32,
+        dw_major_version: 0,
+        dw_minor_version: 0,
+        dw_build_number: 0,
+        dw_platform_id: 0,
+        sz_csd_version: [0; 128],
+    };
+    if unsafe { RtlGetVersion(&mut info) } == 0 { info.dw_build_number } else { 0 }
+}
+
 #[tauri::command(async)]
 fn check_doctor() -> DoctorStatus {
     let exe = core_exe_path();
     let exe_str = exe.to_string_lossy().to_string();
     let pf_prefix = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into()).to_ascii_lowercase();
     let in_program_files = exe_str.to_ascii_lowercase().starts_with(&pf_prefix);
-    let mut sig_valid = false;
-    let mut sig_msg = "未检查".to_string();
-    let mut win_ok = false;
 
     #[cfg(target_os = "windows")]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        let ps = format!(
-            "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $s=Get-AuthenticodeSignature '{}'; $b=[Environment]::OSVersion.Version.Build; \"$($s.Status)|$($s.StatusMessage)|$b\"",
-            exe_str.replace('\'', "''")
-        );
-        if let Ok(out) = Command::new("powershell.exe").creation_flags(CREATE_NO_WINDOW).args(["-NoProfile", "-Command", &ps]).output() {
-            let res = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            let parts: Vec<&str> = res.splitn(3, '|').collect();
-            if parts.len() >= 2 {
-                sig_valid = parts[0] == "Valid";
-                sig_msg = format!("{} ({})", parts[0], parts[1]);
-            }
-            if parts.len() == 3 { win_ok = parts[2].trim().parse::<u32>().unwrap_or(0) >= 19041; }
-        }
-    }
+    let (sig_valid, sig_msg, win_ok) = {
+        let (sv, sm) = if exe.exists() { verify_authenticode_native(&exe_str) } else { (false, "文件不存在".into()) };
+        (sv, sm, get_windows_build_native() >= 19041)
+    };
+    #[cfg(not(target_os = "windows"))]
+    let (sig_valid, sig_msg, win_ok) = (false, "仅支持 Windows".to_string(), false);
+
     DoctorStatus { exe_path: exe_str, in_program_files, signature_valid: sig_valid, signature_message: sig_msg, windows_build_ok: win_ok }
 }
 
@@ -344,7 +574,6 @@ fn show_main_window(app: tauri::AppHandle) {
     }
 }
 
-// ---------------- 全局启动/切换热键线程 (Windows RegisterHotKey) ----------------
 static HOTKEY_TID: OnceLock<u32> = OnceLock::new();
 static PANEL_HOTKEY_ERR: OnceLock<Mutex<String>> = OnceLock::new();
 
@@ -485,7 +714,8 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             launch_core, send_ipc, read_config, write_config, read_image_preview,
-            save_preset_wallpaper, get_monitors, read_log_tail, check_doctor,
+            save_preset_wallpaper, check_files_exist, get_desktop_wallpaper,
+            get_monitors, read_log_tail, check_doctor,
             run_elevated_installer, show_main_window, reload_panel_hotkey, get_panel_hotkey_error
         ])
         .setup(|app| {
@@ -510,11 +740,44 @@ pub fn run() {
                     if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, rect, .. } = event {
                         let app = tray.app_handle();
                         if let Some(tray_win) = app.get_webview_window("tray") {
-                            if tray_win.is_visible().unwrap_or(false) { let _ = tray_win.hide(); }
-                            else {
-                                if let tauri::Position::Physical(pos) = rect.position {
-                                    let _ = tray_win.set_position(PhysicalPosition::new((pos.x - 290).max(16), (pos.y - 420).max(16)));
-                                }
+                            if tray_win.is_visible().unwrap_or(false) {
+                                let _ = tray_win.hide();
+                            } else {
+                                let (raw_x, raw_y) = match rect.position {
+                                    tauri::Position::Physical(p) => (p.x, p.y),
+                                    tauri::Position::Logical(p) => (p.x as i32, p.y as i32),
+                                };
+                                let (raw_w, raw_h) = match rect.size {
+                                    tauri::Size::Physical(s) => (s.width as i32, s.height as i32),
+                                    tauri::Size::Logical(s) => (s.width as i32, s.height as i32),
+                                };
+                                let icon_cx = raw_x + raw_w / 2;
+                                let icon_cy = raw_y + raw_h / 2;
+                                let target_mon = app.available_monitors().unwrap_or_default().into_iter().find(|m| {
+                                    let mp = m.position();
+                                    let ms = m.size();
+                                    icon_cx >= mp.x && icon_cx < mp.x + ms.width as i32 && icon_cy >= mp.y && icon_cy < mp.y + ms.height as i32
+                                }).or_else(|| app.primary_monitor().ok().flatten());
+
+                                let (mx, my, mw, mh, scale) = if let Some(m) = target_mon {
+                                    let mp = m.position();
+                                    let ms = m.size();
+                                    (mp.x, mp.y, ms.width as i32, ms.height as i32, m.scale_factor())
+                                } else {
+                                    (0, 0, 1920, 1080, 1.0)
+                                };
+                                let win_w = (324.0 * scale).round() as i32;
+                                let win_h = (410.0 * scale).round() as i32;
+                                let gap = (10.0 * scale).round() as i32;
+
+                                let min_x = mx + gap;
+                                let max_x = (mx + mw - win_w - gap).max(min_x);
+                                let min_y = my + gap;
+                                let max_y = (my + mh - win_h - gap).max(min_y);
+                                let x = (icon_cx - win_w / 2).clamp(min_x, max_x);
+                                let y = if icon_cy > my + mh / 2 { raw_y - win_h - gap } else { raw_y + raw_h + gap }.clamp(min_y, max_y);
+
+                                let _ = tray_win.set_position(PhysicalPosition::new(x, y));
                                 let _ = tray_win.show();
                                 let _ = tray_win.set_focus();
                             }

@@ -133,10 +133,10 @@ html[data-theme="light"] .meta-pill.warn { color: #d97706; }
 .topo-screen img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; z-index: 2; }
 .monitor-desktop-sim { position: absolute; inset: 0; background: linear-gradient(135deg, #1e293b, #0f172a); padding: 10px; display: flex; flex-direction: column; justify-content: space-between; opacity: 0; transition: opacity .28s; }
 .monitor-desktop-sim.visible { opacity: 1; }
-.fake-win { background: rgba(255,255,255,0.09); border: 1px solid rgba(255,255,255,0.12); border-radius: 5px; height: 58%; padding: 6px; display: flex; flex-direction: column; gap: 4px; }
+.fake-win { background: rgba(15,23,42,0.52); backdrop-filter: blur(4px); border: 1px solid rgba(255,255,255,0.18); border-radius: 5px; height: 58%; padding: 6px; display: flex; flex-direction: column; gap: 4px; box-shadow: 0 4px 12px rgba(0,0,0,0.28); }
 .fake-line { height: 5px; border-radius: 3px; background: rgba(255,255,255,0.25); width: 70%; }
 .fake-line.short { width: 42%; background: rgba(96,165,250,0.5); }
-.fake-taskbar { height: 14px; border-radius: 4px; background: rgba(255,255,255,0.14); }
+.fake-taskbar { height: 14px; border-radius: 4px; background: rgba(15,23,42,0.58); backdrop-filter: blur(4px); border: 1px solid rgba(255,255,255,0.14); }
 .monitor-label { position: absolute; bottom: 6px; left: 8px; font-size: 10.5px; padding: 2px 6px; border-radius: 4px; background: rgba(0,0,0,0.58); color: #e4e4e7; z-index: 3; }
 .cursor-ghost { position: absolute; top: 42%; left: 56%; width: 12px; height: 18px; z-index: 4; transition: opacity .25s; pointer-events: none; }
 
@@ -155,3 +155,9 @@ html[data-theme="light"] .doc-badge.fail { color: #dc2626; }
 .wall-item.active { border-color: var(--m3-primary); box-shadow: 0 0 0 3px var(--m3-primary-container); }
 .wall-item img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .wall-name { position: absolute; inset: auto 0 0 0; padding: 6px 10px; font-size: 11.5px; font-weight: 600; background: linear-gradient(transparent, rgba(0,0,0,0.82)); color: #fff; }
+
+.wall-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.wall-tag { position: absolute; top: 7px; left: 7px; font-size: 10px; font-weight: 700; padding: 2px 6px; border-radius: 999px; background: rgba(0,0,0,0.62); color: #e4e4e7; border: 1px solid rgba(255,255,255,0.18); backdrop-filter: blur(6px); }
+.wall-del { position: absolute; top: 6px; right: 6px; width: 22px; height: 22px; border-radius: 50%; border: none; background: rgba(0,0,0,0.65); color: #fff; font-size: 14px; line-height: 1; cursor: pointer; opacity: 0; transition: .18s; display: grid; place-items: center; }
+.wall-item:hover .wall-del { opacity: 1; }
+.wall-del:hover { background: #ef4444; }
