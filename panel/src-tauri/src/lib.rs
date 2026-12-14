@@ -137,7 +137,36 @@ fn launch_core(mode: String) -> Result<(), String> {
 
 #[tauri::command(async)]
 fn send_ipc(cmd: String) -> Result<serde_json::Value, String> {
-    let mut pipe = OpenOptions::new().read(true).write(true).open(PIPE_PATH).map_err(|_| "OFFLINE".to_string())?;
+    #[cfg(target_os = "windows")]
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn WaitNamedPipeW(lp_named_pipe_name: *const u16, n_time_out: u32) -> i32;
+    }
+
+    let mut pipe_opt = None;
+    for attempt in 0..5 {
+        match OpenOptions::new().read(true).write(true).open(PIPE_PATH) {
+            Ok(p) => {
+                pipe_opt = Some(p);
+                break;
+            }
+            Err(e) if e.raw_os_error() == Some(231) && attempt < 4 => {
+                #[cfg(target_os = "windows")]
+                {
+                    use std::ffi::OsStr;
+                    use std::os::windows::ffi::OsStrExt;
+                    let w_pipe: Vec<u16> = OsStr::new(PIPE_PATH).encode_wide().chain(std::iter::once(0)).collect();
+                    if unsafe { WaitNamedPipeW(w_pipe.as_ptr(), 200) } == 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                }
+                #[cfg(not(target_os = "windows"))]
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
+            Err(_) => return Err("OFFLINE".to_string()),
+        }
+    }
+    let mut pipe = pipe_opt.ok_or_else(|| "OFFLINE".to_string())?;
     pipe.write_all(cmd.as_bytes()).map_err(|e| e.to_string())?;
     pipe.flush().map_err(|e| e.to_string())?;
     let mut buf = [0u8; 1024];

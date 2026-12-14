@@ -925,6 +925,7 @@ static DWORD WINAPI IpcServerThread(LPVOID)
             break;
         if (!connected)
         {
+            DisconnectNamedPipe(hPipe);
             Sleep(50);
             continue;
         }
