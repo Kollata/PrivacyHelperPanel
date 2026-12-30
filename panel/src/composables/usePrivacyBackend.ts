@@ -5,7 +5,8 @@ export interface MonitorItem {
   name: string; x: number; y: number; width: number; height: number; scaleFactor: number; isPrimary: boolean;
 }
 export interface DoctorStatus {
-  exePath: string; inProgramFiles: boolean; signatureValid: boolean; signatureMessage: string; windowsBuildOk: boolean;
+  exePath: string; inProgramFiles: boolean; signatureValid: boolean; signatureMessage: string;
+  windowsBuildOk: boolean; elevatorInstalled: boolean; elevatorRunning: boolean;
 }
 
 export const DEFAULT_HOTKEYS = {

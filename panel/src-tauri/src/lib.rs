@@ -11,6 +11,9 @@ use tauri::{
 };
 
 const PIPE_PATH: &str = r"\\.\pipe\PrivacyHelperIPC";
+const ELEVATOR_PIPE_PATH: &str = r"\\.\pipe\PrivacyHelperElevator";
+static FORCE_ELEVATOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LAUNCH_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 fn def_toggle() -> String { "Ctrl+Alt+F9".into() }
 fn def_exit() -> String { "Ctrl+Alt+F12".into() }
@@ -50,6 +53,7 @@ pub struct MonitorInfo {
 pub struct DoctorStatus {
     pub exe_path: String, pub in_program_files: bool, pub signature_valid: bool,
     pub signature_message: String, pub windows_build_ok: bool,
+    pub elevator_installed: bool, pub elevator_running: bool,
 }
 
 #[derive(Serialize)]
@@ -117,8 +121,149 @@ fn shell_execute(verb: &str, file: &str, params: &str, dir: &str) -> Result<(), 
     if code <= 32 { Err(format!("ShellExecuteW 失败，返回码: {}", code)) } else { Ok(()) }
 }
 
+#[cfg(target_os = "windows")]
+fn check_elevator_service() -> (bool, bool) {
+    use core::ffi::c_void;
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::null;
+
+    #[repr(C)]
+    struct ServiceStatus {
+        dw_service_type: u32,
+        dw_current_state: u32,
+        dw_controls_accepted: u32,
+        dw_win32_exit_code: u32,
+        dw_service_specific_exit_code: u32,
+        dw_check_point: u32,
+        dw_wait_hint: u32,
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenSCManagerW(lp_machine_name: *const u16, lp_database_name: *const u16, dw_desired_access: u32) -> *mut c_void;
+        fn OpenServiceW(h_sc_manager: *mut c_void, lp_service_name: *const u16, dw_desired_access: u32) -> *mut c_void;
+        fn QueryServiceStatus(h_service: *mut c_void, lp_service_status: *mut ServiceStatus) -> i32;
+        fn CloseServiceHandle(h_sc_object: *mut c_void) -> i32;
+    }
+
+    let scm = unsafe { OpenSCManagerW(null(), null(), 0x0001) };
+    if scm.is_null() { return (false, false); }
+    let name: Vec<u16> = OsStr::new("PrivacyHelperElevator").encode_wide().chain(std::iter::once(0)).collect();
+    let svc = unsafe { OpenServiceW(scm, name.as_ptr(), 0x0004) };
+    if svc.is_null() {
+        unsafe { CloseServiceHandle(scm); }
+        return (false, false);
+    }
+    let mut status = ServiceStatus {
+        dw_service_type: 0, dw_current_state: 0, dw_controls_accepted: 0,
+        dw_win32_exit_code: 0, dw_service_specific_exit_code: 0, dw_check_point: 0, dw_wait_hint: 0,
+    };
+    let ok = unsafe { QueryServiceStatus(svc, &mut status) };
+    unsafe {
+        CloseServiceHandle(svc);
+        CloseServiceHandle(scm);
+    }
+    (true, ok != 0 && status.dw_current_state == 4)
+}
+
+#[cfg(target_os = "windows")]
+fn request_elevated_relaunch_internal(mode: &str) -> Result<String, String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    let allowed = ["run", "test", "mousetest", "keyboardtest", "restorecursor"];
+    if !allowed.contains(&mode) {
+        return Err(format!("不支持的模式: {}", mode));
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn WaitNamedPipeW(lp_named_pipe_name: *const u16, n_time_out: u32) -> i32;
+    }
+
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut pipe_opt = None;
+    for attempt in 0..5 {
+        match OpenOptions::new().access_mode(0x0012_019B).security_qos_flags(0x0011_0000).open(ELEVATOR_PIPE_PATH) {
+            Ok(p) => { pipe_opt = Some(p); break; }
+            Err(e) if e.raw_os_error() == Some(231) && attempt < 4 => {
+                let w_pipe: Vec<u16> = OsStr::new(ELEVATOR_PIPE_PATH).encode_wide().chain(std::iter::once(0)).collect();
+                if unsafe { WaitNamedPipeW(w_pipe.as_ptr(), 300) } == 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                }
+            }
+            Err(e) => return Err(format!("无法连接 Elevator 服务（可能未安装或未启动）: {}", e)),
+        }
+    }
+    let mut pipe = pipe_opt.ok_or_else(|| "Elevator 管道繁忙".to_string())?;
+
+    let wide: Vec<u16> = OsStr::new(mode).encode_wide().collect();
+    let bytes: &[u8] = unsafe { std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2) };
+    pipe.write_all(bytes).map_err(|e| e.to_string())?;
+
+    let mut buf = [0u8; 512];
+    let n = pipe.read(&mut buf).map_err(|e| e.to_string())?;
+    let wide_reply: Vec<u16> = buf[..n].chunks_exact(2).map(|c| u16::from_ne_bytes([c[0], c[1]])).collect();
+    Ok(String::from_utf16_lossy(&wide_reply))
+}
+
+#[cfg(target_os = "windows")]
+fn is_core_mutex_alive() -> bool {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenMutexW(dw_desired_access: u32, b_inherit_handle: i32, lp_name: *const u16) -> *mut core::ffi::c_void;
+        fn CloseHandle(h_object: *mut core::ffi::c_void) -> i32;
+    }
+    let name: Vec<u16> = OsStr::new(r"Local\PrivacyHelperSingleInstance")
+        .encode_wide().chain(std::iter::once(0)).collect();
+    let h = unsafe { OpenMutexW(0x0010_0000, 0, name.as_ptr()) };
+    if !h.is_null() {
+        unsafe { CloseHandle(h); }
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(5)
+}
+
+#[cfg(target_os = "windows")]
+fn wait_for_core_exit() {
+    for _ in 0..40 {
+        if !is_core_mutex_alive() && send_ipc("STATUS".into()).is_err() {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn wait_for_core_ready() -> Option<serde_json::Value> {
+    for _ in 0..40 {
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        if let Ok(v) = send_ipc("STATUS".into()) {
+            let band = v["windowBand"].as_u64().unwrap_or(0);
+            let band_known = v["windowBandKnown"].as_bool().unwrap_or(true);
+            if band > 0 || !band_known {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+#[tauri::command(async)]
+fn request_elevated_relaunch(mode: String) -> Result<String, String> {
+    #[cfg(target_os = "windows")]
+    { request_elevated_relaunch_internal(&mode) }
+    #[cfg(not(target_os = "windows"))]
+    { let _ = mode; Err("仅支持 Windows".into()) }
+}
+
 #[tauri::command(async)]
 fn launch_core(mode: String) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
     let exe = core_exe_path();
     if !exe.exists() { return Err(format!("未找到核心引擎: {}", exe.display())); }
     let args = match mode.as_str() {
@@ -129,8 +274,66 @@ fn launch_core(mode: String) -> Result<(), String> {
         _ => "-r run",
     };
     let dir = exe.parent().map(|d| d.to_string_lossy().to_string()).unwrap_or_default();
+
     #[cfg(target_os = "windows")]
-    { shell_execute("open", &exe.to_string_lossy(), args, &dir) }
+    {
+        let is_overlay = matches!(mode.as_str(), "run" | "test" | "");
+        if !is_overlay {
+            return shell_execute("open", &exe.to_string_lossy(), args, &dir);
+        }
+
+        let _guard = LAUNCH_LOCK.get_or_init(|| Mutex::new(())).lock().map_err(|e| e.to_string())?;
+        let elev_mode = if mode == "test" { "test" } else { "run" };
+
+        if send_ipc("STATUS".into()).is_ok() {
+            return Ok(());
+        }
+        if is_core_mutex_alive() {
+            wait_for_core_exit();
+        }
+
+        if FORCE_ELEVATOR.load(Ordering::Relaxed) {
+            if let Ok(reply) = request_elevated_relaunch_internal(elev_mode) {
+                if reply.starts_with("OK:") {
+                    let _ = wait_for_core_ready();
+                    return Ok(());
+                }
+            }
+            FORCE_ELEVATOR.store(false, Ordering::Relaxed);
+        }
+
+        shell_execute("open", &exe.to_string_lossy(), args, &dir)?;
+
+        if let Some(v) = wait_for_core_ready() {
+            let ui_ok = v["uiAccess"].as_bool().unwrap_or(false);
+            let band = v["windowBand"].as_u64().unwrap_or(0);
+            let band_known = v["windowBandKnown"].as_bool().unwrap_or(true);
+            if !ui_ok || (band_known && band != 2) {
+                let (_, elev_running) = check_elevator_service();
+                if elev_running {
+                    let _ = send_ipc("STOP".into());
+                    wait_for_core_exit();
+                    match request_elevated_relaunch_internal(elev_mode) {
+                        Ok(reply) if reply.starts_with("OK:") => {
+                            if let Some(v2) = wait_for_core_ready() {
+                                let ui2 = v2["uiAccess"].as_bool().unwrap_or(false);
+                                let b2 = v2["windowBand"].as_u64().unwrap_or(0);
+                                let bk2 = v2["windowBandKnown"].as_bool().unwrap_or(true);
+                                if ui2 && (!bk2 || b2 == 2) {
+                                    FORCE_ELEVATOR.store(true, Ordering::Relaxed);
+                                }
+                            }
+                            return Ok(());
+                        }
+                        _ => {
+                            let _ = shell_execute("open", &exe.to_string_lossy(), args, &dir);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
     #[cfg(not(target_os = "windows"))]
     { let _ = (args, dir); Err("仅支持 Windows".into()) }
 }
@@ -145,7 +348,14 @@ fn send_ipc(cmd: String) -> Result<serde_json::Value, String> {
 
     let mut pipe_opt = None;
     for attempt in 0..5 {
-        match OpenOptions::new().read(true).write(true).open(PIPE_PATH) {
+        #[cfg(target_os = "windows")]
+        let open_res = {
+            use std::os::windows::fs::OpenOptionsExt;
+            OpenOptions::new().access_mode(0x0012_019B).security_qos_flags(0x0011_0000).open(PIPE_PATH)
+        };
+        #[cfg(not(target_os = "windows"))]
+        let open_res = OpenOptions::new().read(true).write(true).open(PIPE_PATH);
+        match open_res {
             Ok(p) => {
                 pipe_opt = Some(p);
                 break;
@@ -247,7 +457,9 @@ fn write_config(cfg: PrivacyConfig) -> Result<(), String> {
     ];
     if !cfg.image.trim().is_empty() { lines.push(format!("image={}", cfg.image.trim())); }
     else { lines.push("# image=".to_string()); }
-    fs::write(&target, lines.join("\r\n")).map_err(|e| e.to_string())?;
+    let tmp = target.with_extension("cfg.tmp");
+    fs::write(&tmp, lines.join("\r\n")).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, &target).map_err(|e| e.to_string())?;
 
     let meta = fs::metadata(&target).ok();
     let cache_lock = CFG_CACHE.get_or_init(|| Mutex::new(None));
@@ -563,14 +775,18 @@ fn check_doctor() -> DoctorStatus {
     let in_program_files = exe_str.to_ascii_lowercase().starts_with(&pf_prefix);
 
     #[cfg(target_os = "windows")]
-    let (sig_valid, sig_msg, win_ok) = {
+    let (sig_valid, sig_msg, win_ok, elev_inst, elev_run) = {
         let (sv, sm) = if exe.exists() { verify_authenticode_native(&exe_str) } else { (false, "文件不存在".into()) };
-        (sv, sm, get_windows_build_native() >= 19041)
+        let (ei, er) = check_elevator_service();
+        (sv, sm, get_windows_build_native() >= 19041, ei, er)
     };
     #[cfg(not(target_os = "windows"))]
-    let (sig_valid, sig_msg, win_ok) = (false, "仅支持 Windows".to_string(), false);
+    let (sig_valid, sig_msg, win_ok, elev_inst, elev_run) = (false, "仅支持 Windows".to_string(), false, false, false);
 
-    DoctorStatus { exe_path: exe_str, in_program_files, signature_valid: sig_valid, signature_message: sig_msg, windows_build_ok: win_ok }
+    DoctorStatus {
+        exe_path: exe_str, in_program_files, signature_valid: sig_valid, signature_message: sig_msg,
+        windows_build_ok: win_ok, elevator_installed: elev_inst, elevator_running: elev_run,
+    }
 }
 
 #[tauri::command(async)]
@@ -698,9 +914,11 @@ fn spawn_hotkey_thread() {
         let _ = apply_panel_hotkey();
         while unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } > 0 {
             if msg.message == WM_HOTKEY && msg.wparam == 1 {
-                if send_ipc("STOP".into()).is_err() {
-                    let _ = launch_core("run".into());
-                }
+                std::thread::spawn(|| {
+                    if send_ipc("STOP".into()).is_err() {
+                        let _ = launch_core("run".into());
+                    }
+                });
             } else if msg.message == WM_APP_RELOAD {
                 let res = apply_panel_hotkey();
                 if msg.lparam != 0 {
@@ -742,7 +960,7 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
-            launch_core, send_ipc, read_config, write_config, read_image_preview,
+            launch_core, request_elevated_relaunch, send_ipc, read_config, write_config, read_image_preview,
             save_preset_wallpaper, check_files_exist, get_desktop_wallpaper,
             get_monitors, read_log_tail, check_doctor,
             run_elevated_installer, show_main_window, reload_panel_hotkey, get_panel_hotkey_error

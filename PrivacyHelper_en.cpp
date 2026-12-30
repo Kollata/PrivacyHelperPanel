@@ -112,6 +112,7 @@ static ULONG_PTR g_gdiplusToken = 0;
 static std::atomic<bool> g_hideCursorEnabled{ true };
 static std::atomic<bool> g_useMagnifier{ true };
 static std::atomic<DWORD> g_windowBand{ 0 };
+static std::atomic<bool> g_windowBandKnown{ false };
 static std::atomic<ULONGLONG> g_testStartTick{ 0 };
 static std::atomic<bool> g_ipcRunning{ false };
 static constexpr wchar_t IPC_PIPE_NAME[] = L"\\\\.\\pipe\\PrivacyHelperIPC";
@@ -217,6 +218,7 @@ static void LogWindowBand()
     DWORD band = 0;
     if (pGetWindowBand(g_hwnd, &band)) {
         g_windowBand.store(band);
+        g_windowBandKnown.store(true);
         Log(L"Overlay window band = %lu (1=DESKTOP, 2=UIACCESS)", band);
     }
     else
@@ -907,9 +909,9 @@ static DWORD WINAPI IpcServerThread(LPVOID)
     SECURITY_ATTRIBUTES sa{ sizeof(sa), pSD, FALSE };
 
     HANDLE hPipe = CreateNamedPipeW(
-        IPC_PIPE_NAME, PIPE_ACCESS_DUPLEX,
+        IPC_PIPE_NAME, PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
         PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-        2, 2048, 2048, 0, pSD ? &sa : nullptr);
+        1, 2048, 2048, 0, pSD ? &sa : nullptr);
 
     if (hPipe == INVALID_HANDLE_VALUE)
     {
@@ -966,10 +968,10 @@ static DWORD WINAPI IpcServerThread(LPVOID)
                 }
             }
 
-            char resp[640]{};
+            char resp[704]{};
             int len = snprintf(
                 resp, sizeof(resp),
-                "{\"running\":%s,\"pid\":%lu,\"uiAccess\":%s,\"windowBand\":%lu,"
+                "{\"running\":%s,\"pid\":%lu,\"uiAccess\":%s,\"windowBand\":%lu,\"windowBandKnown\":%s,"
                 "\"testMode\":%s,\"remainingSec\":%d,"
                 "\"blockMouse\":%s,\"blockKeyboard\":%s,\"hideCursor\":%s,"
                 "\"cursorMode\":\"%s\",\"virtualScreen\":{\"x\":%d,\"y\":%d,\"w\":%d,\"h\":%d}}",
@@ -977,6 +979,7 @@ static DWORD WINAPI IpcServerThread(LPVOID)
                 GetCurrentProcessId(),
                 s_uiAccess ? "true" : "false",
                 g_windowBand.load(),
+                g_windowBandKnown.load() ? "true" : "false",
                 g_testMode ? "true" : "false",
                 remainingSec,
                 g_blockLocalMouse.load() ? "true" : "false",
@@ -1008,12 +1011,12 @@ static DWORD WINAPI WatchdogThread(LPVOID)
         Sleep(1000);
         ULONGLONG now = GetTickCount64();
 
-        if (now - prevTick > 3000)
+        if (now - prevTick > 2500)
             g_lastHeartbeat.store(now);
         prevTick = now;
 
         ULONGLONG last = g_lastHeartbeat.load();
-        if (last != 0 && now > last && now - last > 5000)
+        if (last != 0 && now > last && now - last > 8000)
         {
             Log(L"Watchdog: no heartbeat for 5s, force exiting.");
             if (g_cursorApplied.load() == 1)
@@ -1356,13 +1359,19 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int)
             L"and launched from a secure directory (e.g., C:\\Program Files\\).");
     }
 
-    HANDLE hMutex = CreateMutexW(nullptr, FALSE, L"Local\\PrivacyHelperSingleInstance");
-    if (hMutex && GetLastError() == ERROR_ALREADY_EXISTS)
+    PSECURITY_DESCRIPTOR pMutexSD = CreateMediumUserPipeSD();
+    SECURITY_ATTRIBUTES mutexSA{ sizeof(mutexSA), pMutexSD, FALSE };
+    HANDLE hMutex = CreateMutexW(pMutexSD ? &mutexSA : nullptr, FALSE, L"Local\\PrivacyHelperSingleInstance");
+    DWORD mutexErr = GetLastError();
+    if (pMutexSD) LocalFree(pMutexSD);
+    if ((!hMutex && mutexErr == ERROR_ACCESS_DENIED) || (hMutex && mutexErr == ERROR_ALREADY_EXISTS))
     {
-        Log(L"Another instance is already running, exiting.");
-        CloseHandle(hMutex);
+        Log(L"Another instance is already running (err=%lu), exiting.", mutexErr);
+        if (hMutex) CloseHandle(hMutex);
         return 0;
     }
 
-    return RunOverlay(hInstance);
+    int rc = RunOverlay(hInstance);
+    if (hMutex) CloseHandle(hMutex);
+    return rc;
 }

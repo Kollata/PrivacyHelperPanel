@@ -1,6 +1,6 @@
-# release.ps1 - build C++ core + Tauri panel, package, commit, tag and push.
+# release.ps1 - build C++ core + elevator + Tauri panel, package, commit, tag and push.
 # Run from the repository root in "Developer PowerShell" (x64):
-#   powershell -ExecutionPolicy Bypass -File .\release.ps1 -Version v0.4.0
+#   powershell -ExecutionPolicy Bypass -File .\release.ps1 -Version v0.4.3
 param([Parameter(Mandatory = $true)][ValidatePattern('^v\d+\.\d+\.\d+$')][string]$Version)
 
 $ErrorActionPreference = "Stop"
@@ -13,7 +13,8 @@ function Run([string]$exe, [string[]]$arguments) {
 
 # 1. Pre-flight checks
 $files = @(
-    "PrivacyHelper_en.cpp", "PrivacyHelper.cfg", "install_privacyhelper.ps1", "Install_PrivacyHelper.bat",
+    "PrivacyHelper_en.cpp", "PrivacyHelperElevator.cpp", "PrivacyHelper.cfg",
+    "install_privacyhelper.ps1", "Install_PrivacyHelper.bat",
     "README.md", "README-ZH.md", "LICENSE", "release.ps1",
     "docs/release-notes/$Version-en.md", "docs/release-notes/$Version-zh.md"
 )
@@ -26,8 +27,13 @@ if (git tag -l $Version) { throw "Tag $Version already exists." }
 if (Select-String -Path "PrivacyHelper.cfg" -Pattern 'C:\\Users\\(?!YourName)' -Quiet) {
     throw "PrivacyHelper.cfg contains a personal user path. Replace it before publishing."
 }
+$verNum = $Version.TrimStart('v')
+if ((Get-Content "panel\src-tauri\tauri.conf.json" -Raw | ConvertFrom-Json).version -ne $verNum) { throw "tauri.conf.json version mismatch" }
+if ((Get-Content "panel\package.json" -Raw | ConvertFrom-Json).version -ne $verNum) { throw "package.json version mismatch" }
+if (-not (Select-String -Path "panel\src-tauri\Cargo.toml" -Pattern "^version = `"$verNum`"" -Quiet)) { throw "Cargo.toml version mismatch" }
+if (-not (Select-String -Path "panel\src\App.vue" -Pattern "v$verNum" -Quiet)) { throw "App.vue version mismatch" }
 
-# 2. Build C++ core + Tauri panel
+# 2. Build C++ core + Elevator service + Tauri panel
 $dist = Join-Path $PSScriptRoot "dist"
 $pkg  = Join-Path $dist "package"
 if (Test-Path $dist) { Remove-Item $dist -Recurse -Force }
@@ -37,6 +43,12 @@ Run "cl.exe" @(
     "/utf-8", "/EHsc", "/O2", "/std:c++17", "/DUNICODE", "/D_UNICODE", "PrivacyHelper_en.cpp",
     "/Fo$dist\", "/Fe$pkg\PrivacyHelper.exe",
     "/link", "/SUBSYSTEM:WINDOWS", "/MANIFEST:EMBED", "/MANIFESTUAC:level='asInvoker' uiAccess='true'"
+)
+
+Run "cl.exe" @(
+    "/utf-8", "/EHsc", "/O2", "/std:c++17", "/DUNICODE", "/D_UNICODE", "PrivacyHelperElevator.cpp",
+    "/Fo$dist\", "/Fe$pkg\PrivacyHelperElevator.exe",
+    "/link", "advapi32.lib", "userenv.lib", "wtsapi32.lib"
 )
 
 Push-Location (Join-Path $PSScriptRoot "panel")

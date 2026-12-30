@@ -162,6 +162,15 @@ const doctorChecks = computed(() => {
         : (bandOk ? 'band = 2 (ZBID_UIACCESS · 可覆盖开始菜单/任务栏)' : 'band = 1 (ZBID_DESKTOP · 无法覆盖系统栏)'),
       ok: bandOk,
     },
+    {
+      title: 'UIAccess 兼容服务 (PrivacyHelperElevator)',
+      detail: d.elevatorRunning
+        ? '服务运行中 · 原生启动拿不到 Band 2 时将自动接管'
+        : d.elevatorInstalled
+          ? '服务已安装但未运行 · 请点击右侧「一键安装与签名」重启服务'
+          : '未安装服务 · 若遇到新版本 Windows 无法进入 Band 2，请点击「一键安装与签名」',
+      ok: d.elevatorRunning,
+    },
   ];
 });
 const doctorPassCount = computed(() => doctorChecks.value.filter((c) => c.ok).length);
@@ -413,7 +422,7 @@ onUnmounted(() => {
         </div>
         <div class="hide-col">
           <div style="font-weight:700;font-size:14.5px;">PrivacyHelper</div>
-          <div style="font-size:11px;opacity:.68;">v0.4.2 · Sidecar UI</div>
+          <div style="font-size:11px;opacity:.68;">v0.4.3 · Sidecar UI</div>
         </div>
       </div>
 
@@ -446,8 +455,8 @@ onUnmounted(() => {
             <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
           </svg>
           <span class="hide-col">环境自检</span>
-          <span v-if="doctorChecks.length" class="nav-badge hide-col" :class="doctorPassCount === 4 ? 'ok' : 'warn'">
-            {{ doctorPassCount }}/4
+          <span v-if="doctorChecks.length" class="nav-badge hide-col" :class="doctorPassCount === doctorChecks.length ? 'ok' : 'warn'">
+            {{ doctorPassCount }}/{{ doctorChecks.length }}
           </span>
         </button>
 
@@ -506,6 +515,19 @@ onUnmounted(() => {
               <span style="opacity:.88;">直接运行无法覆盖任务栏与开始菜单，点击右侧按钮可自动部署并创建桌面快捷方式。</span>
             </div>
             <button class="btn btn-primary" style="padding:7px 14px;font-size:12.5px;flex-shrink:0;" @click="runInstaller">⚡ 一键安装与签名</button>
+          </div>
+
+          <!-- Band 1 运行时降级强提示 -->
+          <div
+            v-if="appState.running && (appState.windowBand !== 2 || !appState.uiAccess)"
+            class="card"
+            style="padding:12px 18px;border-color:rgba(239,68,68,0.55);background:rgba(239,68,68,0.14);display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;"
+          >
+            <div style="font-size:12.5px;line-height:1.45;">
+              <strong style="color:#f87171;">⚠ 当前遮罩仅运行在 Band {{ appState.windowBand }}，无法覆盖开始菜单与任务栏！</strong>
+              <span style="opacity:.9;">请先退出遮罩，点击右侧修复或前往「环境自检」确认 Elevator 服务正在运行。</span>
+            </div>
+            <button class="btn btn-danger" style="padding:7px 14px;font-size:12.5px;flex-shrink:0;" @click="activeTab = 'doctor'; runDoctor()">前往自检</button>
           </div>
           <div class="card hero hero-stacked">
             <div class="hero-left">
